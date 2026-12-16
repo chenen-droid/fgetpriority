@@ -24,62 +24,35 @@ static const int AID_USER_OFFSET = 100000;
 #define is_seccomp_enabled() (!!current->seccomp.mode)
 #endif
 
-#ifdef MODULE
-static uintptr_t init_ns_ksym_p __read_mostly = 0x0;
-static __always_inline struct user_namespace *init_ns_p(void)
+static __always_inline int getpriority_appid(int uid)
 {
-	return (struct user_namespace *)init_ns_ksym_p;
+	if (unlikely(uid >= AID_USER_OFFSET))
+		uid %= AID_USER_OFFSET;
+	return uid;
 }
-static int resolve_init_user_ns(void)
-{ 
-	init_ns_ksym_p = (uintptr_t)kallsyms_lookup_name("init_user_ns");
-	if (!init_ns_ksym_p)
-		return -ENOENT;
-	return 0;
-}
-#else
-#define init_ns_p() ({ &init_user_ns; })
-static int resolve_init_user_ns(void) { return 0; }
-#endif
 
 static __always_inline bool getpriority_should_swap(int who)
 {
 	if (unlikely(!is_seccomp_enabled()))
 		return false;
 
-	// only filter appuid calls
-	int cuid = current_uid().val;
-	if (unlikely(cuid < MIN_APP_PROCESS_UID || who < MIN_APP_PROCESS_UID))
+	/*
+	 * kuid_t is already a global kernel UID; Android multi-user UIDs are
+	 * userId * AID_USER_OFFSET + appId. Compare the full UID for self
+	 * first, then classify by appId so secondary-user system/isolated UIDs
+	 * are not mistaken for package UIDs.
+	 */
+	int caller_uid = current_uid().val;
+	int target_uid = who;
+	if (likely(caller_uid == target_uid))
 		return false;
 
-	if (unlikely(cuid >= AID_USER_OFFSET))
-		cuid %= AID_USER_OFFSET;
+	int caller_appid = getpriority_appid(caller_uid);
+	int target_appid = getpriority_appid(target_uid);
 
-	// convert all isolated processes to appuids
-	if (unlikely(cuid >= MIN_ISOLATED_PROCESS_UID))
-	{
-		struct user_namespace *ns = current_cred()->user_ns;
-		if (ns && ns != init_ns_p())
-		{
-			kuid_t host_kuid = make_kuid(ns, 0);
-			if (uid_valid(host_kuid))
-				cuid = from_kuid(init_ns_p(), host_kuid);
-		}
-	}
-
-	if (unlikely(who >= MIN_ISOLATED_PROCESS_UID))
-	{
-		struct user_namespace *ns = current_cred()->user_ns;
-		if (ns && ns != init_ns_p())
-		{
-			kuid_t host_kuid = make_kuid(ns, 0);
-			if (uid_valid(host_kuid))
-				who = from_kuid(init_ns_p(), host_kuid);
-		}
-	}
-
-	if (unlikely(who >= AID_USER_OFFSET))
-	    who %= AID_USER_OFFSET;
+	// only filter appuid calls
+	if (unlikely(caller_appid < MIN_APP_PROCESS_UID))
+		return false;
 
 	/*
 	 * Isolated-process UIDs (90000-99999) are not package UIDs, so
@@ -87,12 +60,9 @@ static __always_inline bool getpriority_should_swap(int who)
 	 * their own isolated services. It also fingerprints the module
 	 * through priority-syscall consistency checks.
 	 */
-	if (unlikely(who >= MIN_ISOLATED_PROCESS_UID))
-		return false;
-
-	if (likely(cuid == who))
+	if (unlikely(target_appid < MIN_APP_PROCESS_UID ||
+		     target_appid >= MIN_ISOLATED_PROCESS_UID))
 		return false;
 
 	return true;
 }
-

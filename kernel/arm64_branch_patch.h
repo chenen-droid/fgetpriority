@@ -52,7 +52,9 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
  * NOTES:
  * - both symbol_addr and hook_addr must be inside +/-128MB ptrdiff to callsite! else ret -ERANGE
  * - if target bl not found within target_width, ret -ENOENT
- * - returns 0 on success.
+ * - returns 0 only when at least one callsite was found and every patched
+ *   callsite succeeded; returns the patch error otherwise. On error, earlier
+ *   callsites patched in this scan are left redirected and must be restored.
  * - preserves instruction type (e.g., 'BL' becomes a 'BL' to the hook, and 'B' becomes a 'B' to the hook).
  * 
  */
@@ -61,8 +63,14 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
 #define BRANCH_TYPE_B_OR_BL	3
 nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
 {
-	if (!target_callsite || !symbol_addr) {
-		pr_info("%s: no callsite or symbol addr specified!\n", __func__);
+	if (!target_callsite || !symbol_addr || !hook_addr) {
+		pr_info("%s: no callsite, symbol or hook addr specified!\n", __func__);
+		return -EINVAL;
+	}
+
+	if (target_width <= 0) {
+		pr_info("%s: invalid scan width %ld for callsite 0x%lx!\n",
+			__func__, target_width, target_callsite);
 		return -EINVAL;
 	}
 
@@ -120,7 +128,6 @@ start_scan:
 
 	ptrdiff_t delta = hook_addr - curr_addr;
 	if (__builtin_labs(delta) >= bl_max_delta) {
-		__builtin_unreachable(); // see range check above
 		pr_info("%s: callsite 0x%lx to hook 0x%lx out of range! (delta: %ld bytes)\n",  __func__, curr_addr, hook_addr, delta);
 		return -ERANGE;
 	}
@@ -138,6 +145,8 @@ start_scan:
 
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_info("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
+	if (res)
+		return res;
 	patched++;
 
 step_up:

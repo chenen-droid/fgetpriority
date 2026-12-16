@@ -72,20 +72,33 @@ static int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long 
 
 	char *c_sz = strchr(buf, '/');
 	if (!c_sz)
-		return 0;		
+		return 0;
 
-	if (kstrtoul(c_sz + 1, 0, &u_sz))
-		return 0;		
+	// symbol may be followed by " [module]" in sprint_symbol output
+	char *sz_str = c_sz + 1;
+	char *sz_end = sz_str;
+	while (*sz_end && *sz_end > ' ' && *sz_end != '[')
+		sz_end++;
+	*sz_end = '\0';
+
+	if (kstrtoul(sz_str, 0, &u_sz))
+		return 0;
 
 	// null '/', strtok called back.
 	c_sz[0] = 0;
 
 	char *c_off = strchr(buf, '+');
 	if (!c_off)
-		return 0;	
+		return 0;
 
-	if (kstrtoul(c_off + 1, 0, &u_off))
-		return 0;		
+	char *off_str = c_off + 1;
+	char *off_end = off_str;
+	while (*off_end && *off_end > ' ')
+		off_end++;
+	*off_end = '\0';
+
+	if (kstrtoul(off_str, 0, &u_off))
+		return 0;
 
 //	pr_info("symbol_size: %zu \n", u_sz);
 //	pr_info("symbol_offset: %zu \n", u_off);
@@ -180,8 +193,6 @@ found_candidate:;
 	return 0;
 }
 
-static int resolve_init_user_ns(void);
-
 static int bootstrap_module(void)
 {
 	/**
@@ -224,10 +235,6 @@ resolve:
 
 	smp_mb();
 
-	int r = resolve_init_user_ns();
-	if (r)
-		return r;
-
 	return 0;
 }
 
@@ -254,17 +261,22 @@ static __nocfi void __unregister_kprobe(struct kprobe *p)
 }
 #define unregister_kprobe __unregister_kprobe
 
-static size_t get_ksym_size(uintptr_t symbol_addr, size_t retfail)
+static size_t get_ksym_size(uintptr_t symbol_addr)
 {
 	unsigned long offset = 0;
 	unsigned long symbolsize = 0;
 
-	// means lookup failed, just return retfail
-	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset))
-		return retfail;		
+	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset)) {
+		pr_info("%s: failed to resolve symbol size for 0x%lx\n",
+			__func__, symbol_addr);
+		return 0;
+	}
 
-	if (!symbolsize && !offset)
-		return retfail;
+	if (!symbolsize) {
+		pr_info("%s: zero symbol size for 0x%lx (offset 0x%lx)\n",
+			__func__, symbol_addr, offset);
+		return 0;
+	}
 
 	return symbolsize;
 }
@@ -312,6 +324,13 @@ static int __init fgetpriority_init(void)
 		goto done;
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
+#ifdef MODULE
+	if (raw_hooks_residual()) {
+		pr_err("init: raw hooks still active, keeping module loaded\n");
+		ret = 0;
+		goto done;
+	}
+#endif
 	return ret;
 
 done:;
