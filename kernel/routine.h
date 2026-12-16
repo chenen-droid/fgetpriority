@@ -81,6 +81,15 @@ static __always_inline bool getpriority_should_swap(int who)
 	if (unlikely(who >= AID_USER_OFFSET))
 	    who %= AID_USER_OFFSET;
 
+	/*
+	 * Isolated-process UIDs (90000-99999) are not package UIDs, so
+	 * hiding them protects nothing and only breaks processes probing
+	 * their own isolated services. It also fingerprints the module
+	 * through priority-syscall consistency checks.
+	 */
+	if (unlikely(who >= MIN_ISOLATED_PROCESS_UID))
+		return false;
+
 	if (likely(cuid == who))
 		return false;
 
