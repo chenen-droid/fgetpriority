@@ -37,6 +37,12 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 	// we can actually return early if we want to
 	// but, this makes sure everything does the same work.
 	struct user_struct *ret = gphook_find_user(uid);
+	/*
+	 * Clang folds the recursive return value to NULL under -O1+ since
+	 * this function only returns either the recursive result or NULL.
+	 * Keep the loaded result opaque so the non-filtered path returns it.
+	 */
+	asm volatile("" : "+r"(ret));
 	if (getpriority_should_swap(*(int *)&uid)) {
 		gp_free_uid(ret);
 		return nullptr;
