@@ -3,6 +3,7 @@
 use crate::config;
 use crate::guard::{Action, Guard, Observation, CONFIRM};
 use crate::netlink::{self, PolicyState};
+use crate::packages::{self, PackageDb};
 use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
@@ -13,13 +14,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const PERIODIC: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const WAIT_SLICE: Duration = Duration::from_millis(500);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -57,9 +56,22 @@ impl Default for Timings {
             periodic: PERIODIC,
             retry: RETRY,
             debounce: DEBOUNCE,
-            wait_slice: WAIT_SLICE,
+            // Production waits are interrupted by signals, so allow the full
+            // periodic interval without timer-driven idle wakeups.
+            wait_slice: PERIODIC,
             confirm: CONFIRM,
         }
+    }
+}
+
+#[cfg(test)]
+fn test_timings(periodic: Duration) -> Timings {
+    Timings {
+        periodic,
+        retry: Duration::from_millis(100),
+        debounce: Duration::from_millis(40),
+        wait_slice: Duration::from_millis(40),
+        confirm: Duration::from_millis(20),
     }
 }
 
@@ -81,7 +93,7 @@ pub(crate) fn run_loop_for_test(
             ))
         },
         stop,
-        Timings::default(),
+        test_timings(PERIODIC),
     )
 }
 
@@ -94,14 +106,7 @@ pub(crate) fn run_loop_for_test_with_query(
     query: impl Fn() -> io::Result<PolicyState>,
     periodic: Duration,
 ) -> io::Result<()> {
-    let timings = Timings {
-        periodic,
-        retry: Duration::from_millis(100),
-        debounce: Duration::from_millis(40),
-        wait_slice: Duration::from_millis(40),
-        confirm: Duration::from_millis(20),
-    };
-    run_loop(roots, paths, apply, query, stop, timings)
+    run_loop(roots, paths, apply, query, stop, test_timings(periodic))
 }
 
 fn record_kernel_state(
@@ -211,8 +216,52 @@ struct Info {
     config_path: String,
 }
 
-fn observe(roots: &[PathBuf], info: &mut Option<Info>, issue: &mut Option<String>) -> Observation {
-    match sync::resolve(roots) {
+#[derive(Default)]
+pub(crate) struct PackageCache {
+    stamp: Option<config::FileStamp>,
+    db: Option<PackageDb>,
+}
+
+impl PackageCache {
+    fn load(&mut self) -> Result<PackageDb, String> {
+        let stamp = config::file_stamp(Path::new(config::PACKAGES_LIST));
+        self.load_with(stamp, packages::load)
+    }
+
+    pub(crate) fn load_with(
+        &mut self,
+        stamp: Option<config::FileStamp>,
+        load: impl FnOnce() -> Result<PackageDb, String>,
+    ) -> Result<PackageDb, String> {
+        if let Some(current) = &stamp {
+            if self.stamp.as_ref() == Some(current) {
+                if let Some(db) = &self.db {
+                    return Ok(db.clone());
+                }
+            }
+        }
+        match load() {
+            Ok(db) => {
+                self.stamp = stamp;
+                self.db = Some(db.clone());
+                Ok(db)
+            }
+            Err(e) => {
+                self.stamp = None;
+                self.db = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+fn observe(
+    roots: &[PathBuf],
+    cache: &mut PackageCache,
+    info: &mut Option<Info>,
+    issue: &mut Option<String>,
+) -> Observation {
+    match sync::resolve_with(roots, || cache.load()) {
         Ok(resolved) => {
             let path = resolved.config_path.display().to_string();
             if resolved.is_empty_scope() {
@@ -250,14 +299,27 @@ fn make_watcher(roots: &[PathBuf]) -> io::Result<Watcher> {
     Watcher::new(roots, &dirs)
 }
 
+/// Sleep until `duration` elapses or a signal arrives (poll with no fds is
+/// interrupted by signals because handlers are installed without SA_RESTART).
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     let deadline = Instant::now() + duration;
     while !stop.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        thread::sleep((deadline - now).min(Duration::from_millis(100)));
+        let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let rc = unsafe { libc::poll(std::ptr::null_mut(), 0, ms) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
     }
 }
 
@@ -347,6 +409,7 @@ fn run_loop(
     let mut reply_after_sync: Option<String> = None;
     let mut query_supported = true;
     let mut observed: Option<PolicyState> = None;
+    let mut package_cache = PackageCache::default();
     let mut status = Status {
         pid: std::process::id(),
         paused,
@@ -555,7 +618,7 @@ fn run_loop(
             let mut info: Option<Info> = None;
             let mut issue: Option<String> = None;
             let result = guard.process(
-                || observe(roots, &mut info, &mut issue),
+                || observe(roots, &mut package_cache, &mut info, &mut issue),
                 |pairs| apply(pairs),
                 timings.confirm,
             );

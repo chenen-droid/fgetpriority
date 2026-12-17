@@ -116,6 +116,13 @@ empty table to override external writers.
   manager commands run without helper threads, use a 5 s hard timeout, cap
   captured output, and require a successful exit code plus valid parsed
   output before their data is accepted.
+- **Low idle wakeups**: in production the event loop waits on `poll` until
+  the next event, signal or 30 s check; signals (`SIGTERM`/`SIGUSR1`) wake it
+  immediately, so there is no timer-driven 500 ms/100 ms polling while idle
+  or paused. The parsed package database is cached while `packages.list` is
+  unchanged, so configuration-only changes no longer rerun the
+  PackageManager command; the cache is invalidated when `packages.list`
+  changes or loading fails.
 - **State safety**: after a failed submission (including a failed periodic
   reconciliation) the cached kernel state is treated as unknown and the
   revocation latch is released, so the next sync—and the 2 s retry—always

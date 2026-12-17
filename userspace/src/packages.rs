@@ -17,7 +17,7 @@ pub struct Package {
     pub system: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PackageDb {
     entries: Vec<Package>,
     index: HashMap<String, usize>,

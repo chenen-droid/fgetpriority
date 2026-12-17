@@ -1462,6 +1462,65 @@ mod device {
     }
 
     #[test]
+    fn package_cache_reuses_database_until_packages_list_changes() {
+        use crate::daemon::PackageCache;
+        let dir = Fixture::new("pkg-cache");
+        let file = dir.0.join("packages.list");
+        fs::write(&file, b"com.a 10001\n").unwrap();
+        let mut cache = PackageCache::default();
+        let calls = Cell::new(0);
+        let make_db = || {
+            let mut db = PackageDb::new();
+            db.add("com.a", 10001);
+            db
+        };
+        let first = cache
+            .load_with(config::file_stamp(&file), || {
+                calls.set(calls.get() + 1);
+                Ok(make_db())
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        // Same stamp -> cached copy, loader is not called.
+        let second = cache
+            .load_with(config::file_stamp(&file), || {
+                calls.set(calls.get() + 1);
+                Err("must not reload".into())
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(second.entries(), first.entries());
+
+        // Changed packages.list -> reload.
+        fs::write(&file, b"com.a 10001\ncom.b 10002\n").unwrap();
+        let third = cache
+            .load_with(config::file_stamp(&file), || {
+                calls.set(calls.get() + 1);
+                let mut db = make_db();
+                db.add("com.b", 10002);
+                Ok(db)
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(third.len(), 2);
+
+        // No stamp (missing/unreadable file) is never cached.
+        let _ = cache
+            .load_with(None, || {
+                calls.set(calls.get() + 1);
+                Ok(make_db())
+            })
+            .unwrap();
+        let _ = cache
+            .load_with(None, || {
+                calls.set(calls.get() + 1);
+                Ok(make_db())
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
     fn wait_returns_promptly_with_no_events() {
         let dir = Fixture::new("timeout");
         let root = dir.0.join("misc");
