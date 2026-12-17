@@ -211,6 +211,8 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 	return 0;
 }
 
+static struct genl_family fgp_genl_family;
+
 static int fgp_cmd_get_state(struct sk_buff *skb, struct genl_info *info)
 {
 	struct fgp_state state;
