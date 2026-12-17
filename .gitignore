@@ -1,3 +1,4 @@
 ko/
 *.zip
 module/bin/
+/userspace/target/

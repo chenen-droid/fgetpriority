@@ -1,19 +1,10 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
-/* Generated from HMA-OSS preset classes (GPL-2.0, frknkrc44/HMA-OSS). */
-#ifndef HMA_OSS_PRESETS_H
-#define HMA_OSS_PRESETS_H
-#include <stddef.h>
+// SPDX-License-Identifier: GPL-2.0-only
+// Ported from userspace/hma_oss_presets.h (generated from HMA-OSS preset
+// classes, GPL-2.0, frknkrc44/HMA-OSS).
 
-static const char *const hma_preset_accessibility_apps[] = {
-    NULL,
-};
+const HMA_PRESET_CUSTOM_ROM: &[&str] = &["io.chaldeaprjkt.gamespace", "powersaver.pro"];
 
-static const char *const hma_preset_custom_rom[] = {
-    "io.chaldeaprjkt.gamespace",
-    "powersaver.pro",
-};
-
-static const char *const hma_preset_detector_apps[] = {
+const HMA_PRESET_DETECTOR_APPS: &[&str] = &[
     "com.reveny.nativecheck",
     "icu.nullptr.nativetest",
     "io.github.rabehx.securify",
@@ -58,9 +49,9 @@ static const char *const hma_preset_detector_apps[] = {
     "com.thend.integritychecker",
     "com.flinkapps.safteynet",
     "com.bryancandi.knoxcheck",
-};
+];
 
-static const char *const hma_preset_root_apps[] = {
+const HMA_PRESET_ROOT_APPS: &[&str] = &[
     "io.github.a13e300.ksuwebui",
     "com.fox2code.mmm",
     "id.kuato.diskhealth",
@@ -125,13 +116,11 @@ static const char *const hma_preset_root_apps[] = {
     "com.umang96.radon",
     "com.rve.rvkernelmanager",
     "id.xms.xtrakernelmanager",
-};
+];
 
-static const char *const hma_preset_shizuku_dhizuku[] = {
-    "com.rosan.dhizuku",
-};
+const HMA_PRESET_SHIZUKU_DHIZUKU: &[&str] = &["com.rosan.dhizuku"];
 
-static const char *const hma_preset_sus_apps[] = {
+const HMA_PRESET_SUS_APPS: &[&str] = &[
     "com.reveny.vbmetafix.service",
     "berserker.android.apps.sshdroid",
     "com.iamaner.oneclickfreeze",
@@ -149,27 +138,16 @@ static const char *const hma_preset_sus_apps[] = {
     "org.fossify.filemanager",
     "com.amaze.filemanager",
     "com.ceco.gravitybox.unlocker",
-};
+];
 
-static const char *const hma_preset_xposed[] = {
-    "org.frknkrc44.hma_oss",
-};
+const HMA_PRESET_XPOSED: &[&str] = &["org.frknkrc44.hma_oss"];
 
-struct hma_static_preset {
-    const char *name;
-    const char *const *packages;
-    size_t count;
-};
-
-static const struct hma_static_preset hma_static_presets[] = {
-    { "accessibility_apps", hma_preset_accessibility_apps, 0 },
-    { "custom_rom", hma_preset_custom_rom, 2 },
-    { "detector_apps", hma_preset_detector_apps, 44 },
-    { "root_apps", hma_preset_root_apps, 64 },
-    { "shizuku_dhizuku", hma_preset_shizuku_dhizuku, 1 },
-    { "sus_apps", hma_preset_sus_apps, 17 },
-    { "xposed", hma_preset_xposed, 1 },
-};
-#define HMA_STATIC_PRESET_COUNT (sizeof(hma_static_presets) / sizeof(hma_static_presets[0]))
-
-#endif /* HMA_OSS_PRESETS_H */
+pub const STATIC_PRESETS: &[(&str, &[&str])] = &[
+    ("accessibility_apps", &[]),
+    ("custom_rom", HMA_PRESET_CUSTOM_ROM),
+    ("detector_apps", HMA_PRESET_DETECTOR_APPS),
+    ("root_apps", HMA_PRESET_ROOT_APPS),
+    ("shizuku_dhizuku", HMA_PRESET_SHIZUKU_DHIZUKU),
+    ("sus_apps", HMA_PRESET_SUS_APPS),
+    ("xposed", HMA_PRESET_XPOSED),
+];

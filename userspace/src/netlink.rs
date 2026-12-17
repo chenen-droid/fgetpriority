@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Generic netlink upload of the kernel policy table (wire format in
+//! kernel/fgp_policy_uapi.h).
+use crate::policy::Pair;
+
+pub const APP_UID_MIN: u32 = 10000;
+pub const APP_UID_MAX: u32 = 19999;
+pub const MAX_PAIRS: usize = 262144;
+pub const MAX_BYTES: usize = MAX_PAIRS * 8;
+
+const GENL_FAMILY_NAME: &str = "fgp";
+const GENL_VERSION: u8 = 1;
+const FGP_ATTR_BLOB: u16 = 1;
+const FGP_CMD_RESET: u8 = 1;
+const FGP_CMD_CHUNK: u8 = 2;
+const FGP_CMD_COMMIT: u8 = 3;
+
+const NLMSG_HDRLEN: usize = 16;
+const GENL_HDRLEN: usize = 4;
+const NLA_HDRLEN: usize = 4;
+const GENL_ID_CTRL: u16 = 0x10;
+const CTRL_CMD_GETFAMILY: u8 = 3;
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+const NLMSG_ERROR: u16 = 2;
+const NLM_F_REQUEST: u16 = 0x01;
+const NLM_F_ACK: u16 = 0x04;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+const CHUNK_BYTES: usize = 32768;
+
+const fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn put_u16(buf: &mut [u8], off: usize, value: u16) {
+    buf[off..off + 2].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn get_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_ne_bytes([buf[off], buf[off + 1]])
+}
+
+fn get_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn put_header(buf: &mut [u8], len: usize, msg_type: u16, flags: u16, seq: u32) {
+    put_u32(buf, 0, len as u32);
+    put_u16(buf, 4, msg_type);
+    put_u16(buf, 6, flags);
+    put_u32(buf, 8, seq);
+    put_u32(buf, 12, 0);
+}
+
+fn encode_family_query(seq: u32) -> Vec<u8> {
+    let name = GENL_FAMILY_NAME.as_bytes();
+    let name_len = name.len() + 1;
+    let attr_len = NLA_HDRLEN + name_len;
+    let payload = GENL_HDRLEN + attr_len;
+    let msg_len = NLMSG_HDRLEN + payload;
+    let mut buf = vec![0u8; align4(msg_len)];
+    put_header(&mut buf, msg_len, GENL_ID_CTRL, NLM_F_REQUEST, seq);
+    buf[NLMSG_HDRLEN] = CTRL_CMD_GETFAMILY;
+    buf[NLMSG_HDRLEN + 1] = 1;
+    let attr = NLMSG_HDRLEN + GENL_HDRLEN;
+    put_u16(&mut buf, attr, attr_len as u16);
+    put_u16(&mut buf, attr + 2, CTRL_ATTR_FAMILY_NAME);
+    buf[attr + NLA_HDRLEN..attr + NLA_HDRLEN + name.len()].copy_from_slice(name);
+    buf[attr + NLA_HDRLEN + name.len()] = 0;
+    buf
+}
+
+fn encode_command(family: u16, cmd: u8, blob: Option<&[u8]>, seq: u32) -> Vec<u8> {
+    let attr_len = blob.map_or(0, |b| NLA_HDRLEN + b.len());
+    let payload = GENL_HDRLEN + attr_len;
+    let msg_len = NLMSG_HDRLEN + payload;
+    let mut buf = vec![0u8; align4(msg_len)];
+    put_header(&mut buf, msg_len, family, NLM_F_REQUEST | NLM_F_ACK, seq);
+    buf[NLMSG_HDRLEN] = cmd;
+    buf[NLMSG_HDRLEN + 1] = GENL_VERSION;
+    if let Some(blob) = blob {
+        let attr = NLMSG_HDRLEN + GENL_HDRLEN;
+        put_u16(&mut buf, attr, (NLA_HDRLEN + blob.len()) as u16);
+        put_u16(&mut buf, attr + 2, FGP_ATTR_BLOB);
+        buf[attr + NLA_HDRLEN..attr + NLA_HDRLEN + blob.len()].copy_from_slice(blob);
+    }
+    buf
+}
+
+fn parse_family_id(reply: &[u8]) -> Option<u16> {
+    let mut off = 0;
+    while reply.len() - off >= NLMSG_HDRLEN {
+        let rem = &reply[off..];
+        let len = get_u32(rem, 0) as usize;
+        let msg_type = get_u16(rem, 4);
+        if len < NLMSG_HDRLEN || len > rem.len() {
+            break;
+        }
+        if msg_type == GENL_ID_CTRL && len >= NLMSG_HDRLEN + GENL_HDRLEN {
+            let mut attr = NLMSG_HDRLEN + GENL_HDRLEN;
+            while len - attr >= NLA_HDRLEN {
+                let attr_len = get_u16(rem, attr) as usize;
+                if attr_len < NLA_HDRLEN || attr + attr_len > len {
+                    break;
+                }
+                let attr_type = get_u16(rem, attr + 2) & NLA_TYPE_MASK;
+                if attr_type == CTRL_ATTR_FAMILY_ID && attr_len >= NLA_HDRLEN + 2 {
+                    return Some(get_u16(rem, attr + NLA_HDRLEN));
+                }
+                let step = align4(attr_len);
+                if attr + step > len {
+                    break;
+                }
+                attr += step;
+            }
+        }
+        let step = align4(len);
+        if step > rem.len() {
+            break;
+        }
+        off += step;
+    }
+    None
+}
+
+fn parse_ack(reply: &[u8], seq: u32) -> Option<i32> {
+    let mut off = 0;
+    while reply.len() - off >= NLMSG_HDRLEN {
+        let rem = &reply[off..];
+        let len = get_u32(rem, 0) as usize;
+        let msg_type = get_u16(rem, 4);
+        let msg_seq = get_u32(rem, 8);
+        if len < NLMSG_HDRLEN || len > rem.len() {
+            break;
+        }
+        if msg_type == NLMSG_ERROR && msg_seq == seq && len >= NLMSG_HDRLEN + 4 {
+            return Some(get_u32(rem, NLMSG_HDRLEN) as i32);
+        }
+        let step = align4(len);
+        if step > rem.len() {
+            break;
+        }
+        off += step;
+    }
+    None
+}
+
+fn encode_pairs(pairs: &[Pair]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pairs.len() * 8);
+    for pair in pairs {
+        out.extend_from_slice(&pair.caller.to_ne_bytes());
+        out.extend_from_slice(&pair.target.to_ne_bytes());
+    }
+    out
+}
+
+fn reset_blob(total_bytes: usize) -> [u8; 4] {
+    (total_bytes as u32).to_ne_bytes()
+}
+
+fn chunk_blob(offset: usize, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + data.len());
+    out.extend_from_slice(&(offset as u32).to_ne_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod socket {
+    use super::*;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::fd::RawFd;
+
+    struct Socket {
+        fd: RawFd,
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+
+    impl Socket {
+        fn open() -> io::Result<Self> {
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_GENERIC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sock = Self { fd };
+            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let tv = libc::timeval {
+                tv_sec: 2,
+                tv_usec: 0,
+            };
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    &tv as *const _ as *const libc::c_void,
+                    size_of::<libc::timeval>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(sock)
+        }
+
+        fn send(&self, buf: &[u8]) -> io::Result<()> {
+            let mut dst: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            let n = unsafe {
+                libc::sendto(
+                    self.fd,
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len(),
+                    0,
+                    &dst as *const _ as *const libc::sockaddr,
+                    size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let n = unsafe {
+                    libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                return Ok(n as usize);
+            }
+        }
+    }
+
+    fn resolve_family(sock: &Socket) -> io::Result<u16> {
+        let seq = 1;
+        sock.send(&encode_family_query(seq))?;
+        let mut reply = [0u8; 8192];
+        for _ in 0..8 {
+            let n = sock.recv(&mut reply)?;
+            if let Some(id) = parse_family_id(&reply[..n]) {
+                if id != 0 {
+                    return Ok(id);
+                }
+            }
+            if let Some(err) = parse_ack(&reply[..n], seq) {
+                return Err(io::Error::from_raw_os_error(-err));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "generic netlink family not found (module loaded?)",
+        ))
+    }
+
+    fn request(
+        sock: &Socket,
+        family: u16,
+        cmd: u8,
+        blob: Option<&[u8]>,
+        seq: u32,
+    ) -> io::Result<()> {
+        sock.send(&encode_command(family, cmd, blob, seq))?;
+        let mut reply = [0u8; 8192];
+        for _ in 0..32 {
+            let n = sock.recv(&mut reply)?;
+            if let Some(err) = parse_ack(&reply[..n], seq) {
+                return if err == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(err.saturating_neg()))
+                };
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no netlink acknowledgement",
+        ))
+    }
+
+    pub fn push_policy(pairs: &[Pair]) -> io::Result<()> {
+        let bytes = pairs
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "policy too large"))?;
+        if bytes > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("policy too large ({bytes} bytes)"),
+            ));
+        }
+        let sock =
+            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
+        let family = resolve_family(&sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
+        let mut seq = 2u32;
+        request(&sock, family, FGP_CMD_RESET, Some(&reset_blob(bytes)), seq)
+            .map_err(|e| io::Error::new(e.kind(), format!("reset failed: {e}")))?;
+        let data = encode_pairs(pairs);
+        for (index, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
+            let offset = index * CHUNK_BYTES;
+            seq = seq.wrapping_add(1);
+            let blob = chunk_blob(offset, chunk);
+            request(&sock, family, FGP_CMD_CHUNK, Some(&blob), seq)
+                .map_err(|e| io::Error::new(e.kind(), format!("chunk at {offset} failed: {e}")))?;
+        }
+        seq = seq.wrapping_add(1);
+        request(&sock, family, FGP_CMD_COMMIT, None, seq)
+            .map_err(|e| io::Error::new(e.kind(), format!("commit failed: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use socket::push_policy;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "generic netlink requires Linux or Android",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn family_query_layout_matches_kernel_wire_format() {
+        let buf = encode_family_query(7);
+        assert_eq!(get_u32(&buf, 0) as usize, 28);
+        assert_eq!(get_u16(&buf, 4), GENL_ID_CTRL);
+        assert_eq!(get_u16(&buf, 6), NLM_F_REQUEST);
+        assert_eq!(get_u32(&buf, 8), 7);
+        assert_eq!(buf[16], CTRL_CMD_GETFAMILY);
+        assert_eq!(buf[17], 1);
+        assert_eq!(get_u16(&buf, 20) as usize, 8);
+        assert_eq!(get_u16(&buf, 22), CTRL_ATTR_FAMILY_NAME);
+        assert_eq!(&buf[24..28], b"fgp\0");
+        assert_eq!(buf.len(), 28);
+    }
+
+    #[test]
+    fn command_layout_carries_blob_and_alignment() {
+        let blob = [1u8, 2, 3, 4, 5];
+        let buf = encode_command(0x42, FGP_CMD_CHUNK, Some(&blob), 99);
+        assert_eq!(get_u16(&buf, 4), 0x42);
+        assert_eq!(get_u16(&buf, 6), NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(get_u32(&buf, 8), 99);
+        assert_eq!(buf[16], FGP_CMD_CHUNK);
+        assert_eq!(buf[17], GENL_VERSION);
+        assert_eq!(get_u16(&buf, 20) as usize, 4 + blob.len());
+        assert_eq!(get_u16(&buf, 22), FGP_ATTR_BLOB);
+        assert_eq!(&buf[24..29], &blob);
+        // nlmsg_len = 16 + 4 + 4 + 5 = 29, padded to 32.
+        assert_eq!(get_u32(&buf, 0), 29);
+        assert_eq!(buf.len(), 32);
+        let commit = encode_command(0x42, FGP_CMD_COMMIT, None, 100);
+        assert_eq!(get_u32(&commit, 0), 20);
+        assert_eq!(commit.len(), 20);
+    }
+
+    #[test]
+    fn parses_family_id_and_ack_from_replies() {
+        let mut reply = vec![0u8; 36];
+        put_header(&mut reply, 36, GENL_ID_CTRL, 0, 1);
+        put_u16(&mut reply, 20, 8);
+        put_u16(&mut reply, 22, CTRL_ATTR_FAMILY_NAME);
+        reply[24..28].copy_from_slice(b"fgp\0");
+        put_u16(&mut reply, 28, 6);
+        put_u16(&mut reply, 30, CTRL_ATTR_FAMILY_ID);
+        put_u16(&mut reply, 32, 0x1234);
+        assert_eq!(parse_family_id(&reply), Some(0x1234));
+
+        let mut ack = vec![0u8; 20];
+        put_header(&mut ack, 20, NLMSG_ERROR, 0, 55);
+        put_u32(&mut ack, 16, 0);
+        assert_eq!(parse_ack(&ack, 55), Some(0));
+        put_u32(&mut ack, 16, (-22i32) as u32);
+        assert_eq!(parse_ack(&ack, 55), Some(-22));
+        assert_eq!(parse_ack(&ack, 54), None);
+    }
+
+    #[test]
+    fn encodes_pairs_and_chunks_natively() {
+        let pairs = [
+            Pair {
+                caller: 10001,
+                target: 10002,
+            },
+            Pair {
+                caller: 19999,
+                target: 10000,
+            },
+        ];
+        let data = encode_pairs(&pairs);
+        assert_eq!(data.len(), 16);
+        assert_eq!(&data[0..4], &10001u32.to_ne_bytes());
+        assert_eq!(&data[4..8], &10002u32.to_ne_bytes());
+        let blob = chunk_blob(32768, &data);
+        assert_eq!(&blob[0..4], &32768u32.to_ne_bytes());
+        assert_eq!(&blob[4..8], &16u32.to_ne_bytes());
+        assert_eq!(&blob[8..], &data[..]);
+        assert_eq!(reset_blob(16), 16u32.to_ne_bytes());
+        assert!(CHUNK_BYTES % 8 == 0);
+        assert!(MAX_BYTES == MAX_PAIRS * 8);
+    }
+}
