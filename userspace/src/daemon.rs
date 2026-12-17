@@ -3,9 +3,10 @@
 use crate::config;
 use crate::guard::{Action, Guard, Observation, CONFIRM};
 use crate::netlink;
+use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LOCK_PATH: &str = "/data/adb/modules/fgetpriority/fgp-sync.lock";
 const PERIODIC: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -27,6 +27,8 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn on_wake(_: libc::c_int) {}
+
 fn install_signals() {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -35,16 +37,19 @@ fn install_signals() {
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        sa.sa_sigaction = on_wake as *const () as usize;
+        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
     }
 }
 
 #[cfg(test)]
 pub(crate) fn run_loop_for_test(
     roots: &[PathBuf],
+    paths: &Paths,
     stop: &AtomicBool,
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
 ) -> io::Result<()> {
-    run_loop(roots, apply, stop)
+    run_loop(roots, paths, apply, stop)
 }
 
 enum LockState {
@@ -76,6 +81,25 @@ fn acquire_lock(path: &Path) -> LockState {
             }
         }
         Err(e) => LockState::Unavailable(e),
+    }
+}
+
+struct PidGuard {
+    path: PathBuf,
+}
+
+impl PidGuard {
+    fn create(path: &Path) -> io::Result<Self> {
+        state::write_atomic(path, &format!("{}\n", std::process::id()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -111,23 +135,27 @@ fn current_stamp(roots: &[PathBuf]) -> Stamp {
 struct Info {
     apps: usize,
     pairs: usize,
+    config_path: String,
 }
 
 fn observe(roots: &[PathBuf], info: &mut Option<Info>, issue: &mut Option<String>) -> Observation {
     match sync::resolve(roots) {
         Ok(resolved) => {
+            let path = resolved.config_path.display().to_string();
             if resolved.is_empty_scope() {
-                *info = None;
-                let message = format!(
-                    "configuration has no scoped apps ({})",
-                    resolved.config_path.display()
-                );
+                *info = Some(Info {
+                    apps: 0,
+                    pairs: 0,
+                    config_path: path.clone(),
+                });
+                let message = format!("configuration has no scoped apps ({path})");
                 *issue = Some(message.clone());
                 Observation::Empty(message)
             } else {
                 *info = Some(Info {
                     apps: resolved.apps,
                     pairs: resolved.pairs.len(),
+                    config_path: path,
                 });
                 *issue = None;
                 Observation::Rules(resolved.pairs)
@@ -160,8 +188,40 @@ fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     }
 }
 
-pub fn run(roots: &[PathBuf]) -> ExitCode {
-    match run_inner(roots) {
+fn take_request(paths: &Paths) -> Option<state::Request> {
+    let text = fs::read_to_string(paths.request()).ok()?;
+    let _ = fs::remove_file(paths.request());
+    match state::parse_request(&text) {
+        Some(request) => Some(request),
+        None => {
+            eprintln!("fgp-sync: ignoring malformed control request");
+            None
+        }
+    }
+}
+
+fn save_status(paths: &Paths, status: &mut Status) {
+    status.stamp_now();
+    if let Err(e) = status.write(paths) {
+        eprintln!("fgp-sync: cannot write status file: {e}");
+    }
+}
+
+fn set_status(paths: &Paths, status: &mut Status, action: &str, message: &str, paused: bool) {
+    status.action = action.to_string();
+    status.message = message.to_string();
+    status.paused = paused;
+    save_status(paths, status);
+}
+
+fn write_reply(paths: &Paths, id: &str, ok: bool, message: &str) {
+    if let Err(e) = state::write_result(paths, id, ok, message) {
+        eprintln!("fgp-sync: cannot write control reply: {e}");
+    }
+}
+
+pub fn run(roots: &[PathBuf], paths: &Paths) -> ExitCode {
+    match run_inner(roots, paths) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fgp-sync: {e}");
@@ -170,35 +230,162 @@ pub fn run(roots: &[PathBuf]) -> ExitCode {
     }
 }
 
-fn run_inner(roots: &[PathBuf]) -> io::Result<()> {
-    let _lock = match acquire_lock(Path::new(LOCK_PATH)) {
+fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
+    let lock_path = paths.lock();
+    let _lock = match acquire_lock(&lock_path) {
         LockState::Busy => return Ok(()),
         LockState::Held(file) => file,
         LockState::Unavailable(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot acquire lock {LOCK_PATH}: {e}"),
+                format!("cannot acquire lock {}: {e}", lock_path.display()),
             ));
         }
     };
     install_signals();
-    run_loop(roots, netlink::push_policy, &STOP)
+    run_loop(roots, paths, netlink::push_policy, &STOP)
 }
 
 fn run_loop(
     roots: &[PathBuf],
+    paths: &Paths,
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
+    let mut paused = paths.is_paused();
+    let mut paused_cleared = !paused;
     let mut watcher: Option<Watcher> = None;
     let mut watch_init_logged = false;
     let mut last_stamp: Option<Stamp> = None;
-    let mut pending_sync = true;
+    let mut pending_sync = !paused;
     let mut failed = false;
     let mut next_check = Instant::now();
+    let mut reply_after_sync: Option<String> = None;
+    let mut status = Status {
+        pid: std::process::id(),
+        paused,
+        action: if paused { "paused" } else { "starting" }.to_string(),
+        ..Status::default()
+    };
+    save_status(paths, &mut status);
 
     while !stop.load(Ordering::SeqCst) {
+        if let Some(request) = take_request(paths) {
+            match request.command {
+                RequestCommand::Clear => {
+                    let mut ok = true;
+                    let message;
+                    match paths.set_paused() {
+                        Err(e) => {
+                            ok = false;
+                            message = format!("cannot persist paused state: {e}");
+                            set_status(paths, &mut status, "error", &message, paused);
+                        }
+                        Ok(()) => {
+                            paused = true;
+                            paused_cleared = false;
+                            pending_sync = false;
+                            watcher = None;
+                            guard = Guard::default();
+                            reply_after_sync = None;
+                            match apply(&[]) {
+                                Ok(()) => {
+                                    paused_cleared = true;
+                                    message = "policy cleared; management paused".to_string();
+                                    set_status(paths, &mut status, "paused", &message, true);
+                                }
+                                Err(e) => {
+                                    ok = false;
+                                    message =
+                                        format!("management paused, but clearing failed: {e}");
+                                    set_status(paths, &mut status, "error", &message, true);
+                                }
+                            }
+                            eprintln!("fgp-sync: {message}");
+                            next_check =
+                                Instant::now() + if paused_cleared { PERIODIC } else { RETRY };
+                        }
+                    }
+                    write_reply(paths, &request.id, ok, &message);
+                    continue;
+                }
+                RequestCommand::Resume => match paths.clear_paused() {
+                    Ok(()) => {
+                        paused = false;
+                        paused_cleared = true;
+                        guard = Guard::default();
+                        watcher = None;
+                        pending_sync = true;
+                        failed = false;
+                        next_check = Instant::now();
+                        reply_after_sync = Some(request.id.clone());
+                        set_status(
+                            paths,
+                            &mut status,
+                            "resuming",
+                            "manual resume requested",
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        let message = format!("cannot clear paused state: {e}");
+                        write_reply(paths, &request.id, false, &message);
+                        set_status(paths, &mut status, "error", &message, paused);
+                        continue;
+                    }
+                },
+                RequestCommand::Once => {
+                    if paused {
+                        write_reply(
+                            paths,
+                            &request.id,
+                            false,
+                            "daemon is paused (use --resume to resume management)",
+                        );
+                    } else {
+                        pending_sync = true;
+                        failed = false;
+                        next_check = Instant::now();
+                        reply_after_sync = Some(request.id.clone());
+                    }
+                }
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if paused {
+            if !paused_cleared && Instant::now() >= next_check {
+                match apply(&[]) {
+                    Ok(()) => {
+                        paused_cleared = true;
+                        failed = false;
+                        next_check = Instant::now() + PERIODIC;
+                        set_status(
+                            paths,
+                            &mut status,
+                            "paused",
+                            "policy cleared; management paused",
+                            true,
+                        );
+                    }
+                    Err(e) => {
+                        failed = true;
+                        next_check = Instant::now() + RETRY;
+                        let message = format!("clearing while paused failed: {e}");
+                        eprintln!("fgp-sync: {message}");
+                        set_status(paths, &mut status, "error", &message, true);
+                    }
+                }
+            }
+            let remaining = next_check.saturating_duration_since(Instant::now());
+            sleep_interruptible(stop, remaining.min(WAIT_SLICE));
+            continue;
+        }
+
         if pending_sync {
             if watcher.is_none() {
                 match make_watcher(roots) {
@@ -235,29 +422,54 @@ fn run_loop(
                     failed = false;
                     pending_sync = false;
                     next_check = Instant::now() + PERIODIC;
-                    match action {
+                    if let Some(info) = &info {
+                        status.config_path = info.config_path.clone();
+                        status.apps = info.apps;
+                        status.pairs = info.pairs;
+                    }
+                    let (name, message) = match action {
                         Action::Applied => {
-                            if let Some(info) = &info {
-                                eprintln!(
-                                    "fgp-sync: {} pair(s) from {} app config(s): applied",
-                                    info.pairs, info.apps
-                                );
-                            }
+                            let message = info.as_ref().map_or_else(
+                                || "policy applied".to_string(),
+                                |info| {
+                                    format!(
+                                        "{} pair(s) from {} app config(s): applied",
+                                        info.pairs, info.apps
+                                    )
+                                },
+                            );
+                            eprintln!("fgp-sync: {message}");
+                            ("applied", message)
                         }
                         Action::Cleared => {
-                            eprintln!(
-                                "fgp-sync: policy cleared ({})",
+                            let message = format!(
+                                "policy cleared ({})",
                                 issue.as_deref().unwrap_or("configuration invalid")
                             );
+                            eprintln!("fgp-sync: {message}");
+                            ("cleared", message)
                         }
-                        Action::Unchanged | Action::Latched => {}
+                        Action::Unchanged => ("unchanged", "no change".to_string()),
+                        Action::Latched => (
+                            "latched",
+                            "configuration still invalid or empty; already cleared".to_string(),
+                        ),
+                    };
+                    set_status(paths, &mut status, name, &message, false);
+                    if let Some(id) = reply_after_sync.take() {
+                        write_reply(paths, &id, true, &message);
                     }
                 }
                 Err(e) => {
                     failed = true;
                     pending_sync = false;
                     next_check = Instant::now() + RETRY;
-                    eprintln!("fgp-sync: sync failed, retrying: {e}");
+                    let message = e.to_string();
+                    eprintln!("fgp-sync: sync failed, retrying: {message}");
+                    set_status(paths, &mut status, "error", &message, false);
+                    if let Some(id) = reply_after_sync.take() {
+                        write_reply(paths, &id, false, &message);
+                    }
                 }
             }
         }
@@ -272,16 +484,18 @@ fn run_loop(
                 continue;
             }
             // Local inputs are unchanged; reconcile the kernel table in case an
-            // external process (--clear / --once) modified it.
+            // external process modified it while the daemon was not looking.
             match guard.reconcile(|pairs| apply(pairs)) {
                 Ok(_) => {
                     failed = false;
                     next_check = Instant::now() + PERIODIC;
                 }
                 Err(e) => {
-                    eprintln!("fgp-sync: periodic reconcile failed, retrying: {e}");
+                    let message = format!("periodic reconcile failed, retrying: {e}");
+                    eprintln!("fgp-sync: {message}");
                     failed = true;
                     next_check = Instant::now() + RETRY;
+                    set_status(paths, &mut status, "error", &message, false);
                 }
             }
         }

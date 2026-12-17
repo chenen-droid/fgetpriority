@@ -18,34 +18,62 @@ The module ZIP workflow copies it to `module/bin/fgp-sync`.
 ## Usage
 
 ```sh
-fgp-sync [--once | --dump | --daemon | --clear]
+fgp-sync [--once | --dump | --daemon | --clear | --resume | --status]
 ```
 
-The four modes are mutually exclusive; combining them exits with status 2.
+All modes are mutually exclusive; combining them exits with status 2.
 With no mode flag, `--once` is the default.
 
-- `--once`: resolve the configuration and upload the policy. Missing,
-  malformed or empty configurations are confirmed after 300 ms before an
-  empty policy is uploaded to revoke stale rules.
+- `--once`: resolve the configuration and apply it once. Missing, malformed
+  or empty configurations are confirmed after 300 ms before an empty policy
+  is uploaded. If a daemon is running, the request is sent to the daemon
+  instead of writing directly.
 - `--dump`: read-only; print resolved `caller target` appId pairs without
-  uploading, clearing or waiting for confirmation.
+  writing anything.
 - `--daemon`: keep watching the configuration and package database, and
   re-sync on changes.
-- `--clear`: **one-shot** upload of an empty policy without reading any
-  configuration. It is not a permanent off switch while a daemon is
-  running: a running daemon's 30 s reconciliation will restore the policy
-  resolved from a valid configuration (or re-clear while the configuration
-  is invalid). Stop the daemon first if the table must stay cleared.
+- `--clear`: clear the active table and **pause** daemon management. The
+  pause is persisted (`fgp-sync.paused`), survives daemon restarts and
+  reboots, and prevents the daemon from re-applying rules. Use `--resume`
+  to leave this state. If a daemon is running the clear/pause request is
+  routed through it; otherwise the CLI performs the clear directly and
+  writes the pause marker.
+- `--resume`: clear the pause marker and resume management. A running
+  daemon resets its cached state and applies the current configuration
+  immediately; without a daemon the command applies once.
+- `--status`: read-only diagnostics: daemon running/pid, pause flag, last
+  stored sync result, current configuration classification. The kernel
+  table itself is not queryable because the kernel protocol currently has
+  no status command.
 
 ### Exit status
 
-- `--once`: 0 when the kernel table was updated successfully, including a
-  fail-open clear for a missing/malformed/empty configuration; 1 when
-  resolution, upload or clearing failed; 2 for usage errors.
-- `--dump`: 0 only when the configuration resolved successfully; 1 otherwise.
-- `--clear`: 0 when the empty table was accepted; 1 otherwise.
-- `--daemon`: 0 when an existing instance already holds the lock; 1 on lock
-  or fatal errors.
+- `--once`: 0 when the table was updated or the request succeeded (including
+  a fail-open clear for an invalid/empty configuration); 1 on resolution,
+  upload, clearing or daemon-request failure; 2 for usage errors.
+- `--dump` / `--status`: 0 when the read-only check completed; 1 only for
+  dump resolution failures.
+- `--clear` / `--resume`: 0 when the operation and daemon reply succeeded;
+  1 otherwise.
+- `--daemon`: 0 when an existing instance holds the lock or the daemon stops
+  cleanly; 1 on fatal/lock errors.
+
+## Shared state files
+
+All state lives in `/data/adb/modules/fgetpriority/`:
+
+| File | Purpose |
+|---|---|
+| `fgp-sync.lock` | `flock` single-instance lock |
+| `fgp-sync.pid` | daemon pid written while running |
+| `fgp-sync.paused` | persistent manual-clear / pause marker |
+| `fgp-sync.request` | CLI → daemon control request (clear / resume / once) |
+| `fgp-sync.result` | daemon → CLI single reply, matched by request id |
+| `fgp-sync.status` | last sync action/message/config summary for `--status` |
+
+The daemon is the single writer while running: `--once`, `--clear` and
+`--resume` are routed through the request/result files and a `SIGUSR1`
+wakeup. When no daemon is running, the CLI may write the kernel directly.
 
 ## Configuration states
 
@@ -71,6 +99,10 @@ empty table to override external writers.
 
 ## Daemon behavior
 
+- **Manual pause has priority**: while `fgp-sync.paused` exists the daemon
+  does not resolve/apply configuration. A running pause still retries the
+  empty-table clear until it succeeds. Exiting and restarting the daemon
+  keeps the paused state; only `--resume` leaves it.
 - **Non-blocking inotify**: the event loop uses `poll` with a timeout and
   never issues blocking reads; the read loop also checks the deadline during
   event storms. Unrelated files are filtered out; atomic replacement,
@@ -88,10 +120,10 @@ empty table to override external writers.
   reconciliation) the cached kernel state is treated as unknown and the
   revocation latch is released, so the next sync—and the 2 s retry—always
   re-submits. The 30 s periodic reconciliation re-applies the last desired
-  table so external `--clear`/`--once` runs cannot leave the daemon's view
-  diverged.
-- Single-instance locking via `/data/adb/modules/fgetpriority/fgp-sync.lock`;
-  failure to acquire the lock exits with an error instead of running unlocked.
+  table while management is active, so external writers cannot leave the
+  daemon's view diverged.
+- Single-instance locking via `fgp-sync.lock`; failure to acquire the lock
+  exits with an error instead of running unlocked.
 - `SIGTERM`/`SIGINT` stop the daemon cleanly.
 
 ## Tests

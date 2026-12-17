@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 mod config;
+mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod daemon;
 mod guard;
@@ -8,11 +9,13 @@ mod netlink;
 mod packages;
 mod policy;
 mod presets;
+mod state;
 mod sync;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod watch;
 
 use guard::CONFIRM;
+use state::{Paths, RequestCommand};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,9 +23,12 @@ use std::thread;
 use std::time::Duration;
 use sync::{ResolveError, Resolved};
 
-const USAGE: &str = "usage: fgp-sync [--once | --dump | --daemon | --clear]\n\
-  --clear   one-shot clear of the active table; a running daemon may re-apply its policy\n\
-  --once    resolve config and upload policy once (default); invalid/empty config clears stale rules\n\
+const USAGE: &str =
+    "usage: fgp-sync [--once | --dump | --daemon | --clear | --resume | --status]\n\
+  --clear   clear the active table and pause daemon management until --resume\n\
+  --resume  resume daemon management and apply the current configuration\n\
+  --status  read-only diagnostics: daemon state, pause flag, last sync, config summary\n\
+  --once    resolve config and apply once (default); routes through a running daemon\n\
   --dump    read-only; print resolved caller/target appId pairs\n\
   --daemon  keep watching HMA-OSS config and re-sync";
 
@@ -32,6 +38,8 @@ enum Command {
     Dump,
     Daemon,
     Clear,
+    Resume,
+    Status,
 }
 
 fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
@@ -43,6 +51,8 @@ fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
             "--dump" => Command::Dump,
             "--daemon" => Command::Daemon,
             "--clear" => Command::Clear,
+            "--resume" => Command::Resume,
+            "--status" => Command::Status,
             other => return Err(format!("unknown argument: {other}")),
         };
         if let Some(previous) = mode {
@@ -94,7 +104,7 @@ fn print_dump(resolved: &Resolved) {
     }
 }
 
-fn run_once(dump: bool) -> ExitCode {
+fn run_once_direct(dump: bool) -> ExitCode {
     if dump {
         return match sync::resolve(&roots()) {
             Ok(resolved) => {
@@ -149,17 +159,136 @@ fn run_once(dump: bool) -> ExitCode {
     }
 }
 
-fn clear() -> ExitCode {
-    match netlink::push_policy(&[]) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("fgp-sync: {e}");
+fn command_once(paths: &Paths) -> ExitCode {
+    if control::daemon_pid(paths).is_some() {
+        match control::send_request(paths, RequestCommand::Once) {
+            Ok(message) => {
+                if message.is_empty() {
+                    eprintln!("fgp-sync: daemon sync complete");
+                } else {
+                    eprintln!("fgp-sync: daemon: {message}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        run_once_direct(false)
+    }
+}
+
+fn command_clear(paths: &Paths) -> ExitCode {
+    if control::daemon_pid(paths).is_some() {
+        return match control::send_request(paths, RequestCommand::Clear) {
+            Ok(message) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let push = netlink::push_policy(&[]);
+    let paused = paths.set_paused();
+    match (push, paused) {
+        (Ok(()), Ok(())) => {
+            eprintln!("fgp-sync: policy cleared; management paused (use --resume to resume)");
+            ExitCode::SUCCESS
+        }
+        (Err(e), _) => {
+            eprintln!("fgp-sync: clearing failed: {e}");
+            ExitCode::FAILURE
+        }
+        (Ok(()), Err(e)) => {
+            eprintln!("fgp-sync: policy cleared, but cannot persist paused state: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn command_resume(paths: &Paths) -> ExitCode {
+    if control::daemon_pid(paths).is_some() {
+        return match control::send_request(paths, RequestCommand::Resume) {
+            Ok(message) => {
+                eprintln!("fgp-sync: daemon: {message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Err(e) = paths.clear_paused() {
+        eprintln!("fgp-sync: cannot clear paused state: {e}");
+        return ExitCode::FAILURE;
+    }
+    eprintln!("fgp-sync: management resumed (daemon not running; applying once)");
+    run_once_direct(false)
+}
+
+fn print_status(paths: &Paths) {
+    match control::daemon_pid(paths) {
+        Some(pid) => println!("daemon: running (pid {pid})"),
+        None => println!("daemon: not running"),
+    }
+    let paused = paths.is_paused();
+    println!(
+        "paused: {}",
+        if paused {
+            "yes (manual clear; use --resume)"
+        } else {
+            "no"
+        }
+    );
+    match state::Status::read(paths) {
+        Some(status) => {
+            println!("last_update_unix: {}", status.updated);
+            println!("last_action: {}", status.action);
+            if !status.message.is_empty() {
+                println!("last_message: {}", status.message);
+            }
+            if !status.config_path.is_empty() {
+                println!("config_path: {}", status.config_path);
+                println!("last_apps: {}", status.apps);
+                println!("last_pairs: {}", status.pairs);
+            }
+        }
+        None => println!("status_file: none"),
+    }
+    match sync::resolve(&roots()) {
+        Ok(resolved) if resolved.is_empty_scope() => {
+            println!(
+                "config_now: empty scope ({})",
+                resolved.config_path.display()
+            );
+        }
+        Ok(resolved) => println!(
+            "config_now: {} pair(s) from {} app config(s) ({})",
+            resolved.pairs.len(),
+            resolved.apps,
+            resolved.config_path.display()
+        ),
+        Err(ResolveError::Config(message)) => println!("config_now: invalid: {message}"),
+        Err(ResolveError::Other(message)) => println!("config_now: unavailable: {message}"),
+    }
+    println!("kernel_table: not queryable (no kernel status command)");
+}
+
+fn reset_sigpipe() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() -> ExitCode {
+    reset_sigpipe();
     let args: Vec<String> = env::args().skip(1).collect();
     let command = match parse_command(&args) {
         Ok(Some(command)) => command,
@@ -173,14 +302,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let paths = Paths::default_module();
     match command {
-        Command::Clear => clear(),
-        Command::Once => run_once(false),
-        Command::Dump => run_once(true),
+        Command::Clear => command_clear(&paths),
+        Command::Resume => command_resume(&paths),
+        Command::Status => {
+            print_status(&paths);
+            ExitCode::SUCCESS
+        }
+        Command::Once => command_once(&paths),
+        Command::Dump => run_once_direct(true),
         Command::Daemon => {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                daemon::run(&roots())
+                daemon::run(&roots(), &paths)
             }
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {

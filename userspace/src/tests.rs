@@ -4,6 +4,7 @@ use crate::guard::{Action, Guard, Observation};
 use crate::hma::{self, HmaRules};
 use crate::packages::PackageDb;
 use crate::policy::{self, Pair};
+use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError, Resolved};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -936,12 +937,70 @@ fn cli_rejects_conflicting_or_unknown_modes() {
         parse_command(&args(&["--clear"])).unwrap(),
         Some(Command::Clear)
     );
+    assert_eq!(
+        parse_command(&args(&["--resume"])).unwrap(),
+        Some(Command::Resume)
+    );
+    assert_eq!(
+        parse_command(&args(&["--status"])).unwrap(),
+        Some(Command::Status)
+    );
     assert!(parse_command(&args(&["--once", "--dump"])).is_err());
     assert!(parse_command(&args(&["--dump", "--daemon"])).is_err());
     assert!(parse_command(&args(&["--clear", "--dump"])).is_err());
     assert!(parse_command(&args(&["--daemon", "--once"])).is_err());
+    assert!(parse_command(&args(&["--clear", "--resume"])).is_err());
+    assert!(parse_command(&args(&["--status", "--once"])).is_err());
     assert!(parse_command(&args(&["--bogus"])).is_err());
     assert_eq!(parse_command(&args(&["--help"])).unwrap(), None);
+}
+
+#[test]
+fn state_files_requests_and_status_roundtrip() {
+    let dir = Fixture::new("state");
+    let paths = Paths::new(&dir.0);
+    assert!(!paths.is_paused());
+    paths.set_paused().unwrap();
+    assert!(paths.is_paused());
+    paths.clear_paused().unwrap();
+    assert!(!paths.is_paused());
+    paths.clear_paused().unwrap();
+
+    state::write_atomic(&paths.request(), "req-1\nclear\n").unwrap();
+    let text = fs::read_to_string(paths.request()).unwrap();
+    let request = state::parse_request(&text).unwrap();
+    assert_eq!(request.id, "req-1");
+    assert_eq!(request.command, RequestCommand::Clear);
+    assert!(state::parse_request("id\nbogus\n").is_none());
+    assert!(state::parse_request("\nclear\n").is_none());
+    assert!(state::parse_request("").is_none());
+
+    state::write_result(&paths, "req-1", true, "policy cleared\nmulti").unwrap();
+    let text = fs::read_to_string(paths.result()).unwrap();
+    let (id, ok, message) = state::parse_result(&text).unwrap();
+    assert_eq!(id, "req-1");
+    assert!(ok);
+    assert_eq!(message, "policy cleared multi");
+    state::write_result(&paths, "req-2", false, "boom").unwrap();
+    let text = fs::read_to_string(paths.result()).unwrap();
+    let (id, ok, message) = state::parse_result(&text).unwrap();
+    assert_eq!(id, "req-2");
+    assert!(!ok);
+    assert_eq!(message, "boom");
+
+    let status = Status {
+        pid: 42,
+        paused: true,
+        updated: 123,
+        action: "paused".into(),
+        message: "manual=clear".into(),
+        config_path: "/x/config.json".into(),
+        apps: 3,
+        pairs: 7,
+    };
+    status.write(&paths).unwrap();
+    let parsed = Status::read(&paths).unwrap();
+    assert_eq!(parsed, status);
 }
 
 #[test]
@@ -1112,6 +1171,9 @@ mod device {
         let root = dir.0.join("misc");
         let config_dir = root.join("hide_my_applist_test");
         fs::create_dir_all(&config_dir).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
         let config_path = config_dir.join("config.json");
         let db = crate::packages::load().expect("package database");
         // Pick any two distinct in-range app packages on this device.
@@ -1144,8 +1206,9 @@ mod device {
         let roots = vec![root.clone()];
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let paths_thread = paths.clone();
         let handle = std::thread::spawn(move || {
-            daemon::run_loop_for_test(&roots, &stop_thread, move |pairs| {
+            daemon::run_loop_for_test(&roots, &paths_thread, &stop_thread, move |pairs| {
                 tx.send(pairs.to_vec())
                     .map_err(|_| std::io::Error::other("channel closed"))?;
                 Ok(())
@@ -1197,11 +1260,103 @@ mod device {
             .expect("second restored apply");
         assert_eq!(restored_again, first);
 
+        let wait_reply = |id: &str| -> (bool, String) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = fs::read_to_string(paths.result()) {
+                    if let Some((reply_id, ok, message)) = state::parse_result(&text) {
+                        if reply_id == id {
+                            let _ = fs::remove_file(paths.result());
+                            return (ok, message);
+                        }
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for reply {id}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Control request: clear pauses management and keeps the table empty.
+        state::write_atomic(&paths.request(), "c1\nclear\n").unwrap();
+        let cleared_req = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clear request apply");
+        assert!(cleared_req.is_empty());
+        let (ok, message) = wait_reply("c1");
+        assert!(ok, "{message}");
+        assert!(paths.is_paused());
+        let status = Status::read(&paths).expect("status file");
+        assert!(status.paused);
+        assert_eq!(status.action, "paused");
+
+        // Config changes while paused are ignored.
+        fs::write(&config_path, r#"{"scope":{}}"#).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
+
+        // One-shot sync is rejected while paused.
+        state::write_atomic(&paths.request(), "o1\nonce\n").unwrap();
+        let (ok, message) = wait_reply("o1");
+        assert!(!ok);
+        assert!(message.contains("paused"), "{message}");
+
+        // Resume applies the current config again and clears the pause marker.
+        fs::write(&config_path, &doc).unwrap();
+        state::write_atomic(&paths.request(), "r1\nresume\n").unwrap();
+        let resumed = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resume apply");
+        assert_eq!(resumed, first);
+        let (ok, message) = wait_reply("r1");
+        assert!(ok, "{message}");
+        assert!(!paths.is_paused());
+
+        // Sync request while running replies success even when unchanged.
+        state::write_atomic(&paths.request(), "o2\nonce\n").unwrap();
+        let (ok, message) = wait_reply("o2");
+        assert!(ok, "{message}");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
         // The loop stops via its own flag without process-wide signals.
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let started = Instant::now();
         handle.join().unwrap().unwrap();
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn daemon_starts_paused_from_marker_and_clears() {
+        use crate::daemon;
+        let dir = Fixture::new("paused-start");
+        let root = dir.0.join("misc");
+        fs::create_dir_all(&root).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
+        paths.set_paused().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
+        let roots = vec![root];
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let paths_thread = paths.clone();
+        let handle = std::thread::spawn(move || {
+            daemon::run_loop_for_test(&roots, &paths_thread, &stop_thread, move |pairs| {
+                tx.send(pairs.to_vec())
+                    .map_err(|_| std::io::Error::other("closed"))?;
+                Ok(())
+            })
+        });
+        let cleared = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused startup clear");
+        assert!(cleared.is_empty());
+        assert!(paths.is_paused());
+        let status = Status::read(&paths).expect("status file");
+        assert!(status.paused);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
     }
 
     #[test]
