@@ -75,6 +75,22 @@ jobs:
           path: module/ko
           merge-multiple: true
 
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          local-cache: false
+
+      - name: Build fgp-sync
+        run: |
+            set -euo pipefail
+            mkdir -p module/bin
+            "${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang" \
+              -static -O2 -Wall -Wextra -s \
+              -o module/bin/fgp-sync userspace/fgp-sync.c
+            ls -l module/bin/fgp-sync
+
       - name: Create module ZIP
         id: zip
         run: |
