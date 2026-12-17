@@ -4,7 +4,11 @@ MODDIR=${0%/*}
 KO="$MODDIR/ko/fgetpriority.ko"
 SYNC="$MODDIR/bin/fgp-sync"
 
-pkill -9 -x fgp-sync 2>/dev/null
+if pkill -15 -x fgp-sync 2>/dev/null; then
+	# Let the daemon exit and release its lock before forcing it.
+	sleep 1
+	pkill -9 -x fgp-sync 2>/dev/null
+fi
 
 kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
 echo 1 > /proc/sys/kernel/kptr_restrict
