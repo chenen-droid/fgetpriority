@@ -966,27 +966,58 @@ fn state_files_requests_and_status_roundtrip() {
     assert!(!paths.is_paused());
     paths.clear_paused().unwrap();
 
-    state::write_atomic(&paths.request(), "req-1\nclear\n").unwrap();
-    let text = fs::read_to_string(paths.request()).unwrap();
+    let now = state::now_ms();
+    let req_path = paths.request_for("req-1");
+    state::write_atomic(
+        &req_path,
+        &state::render_request("req-1", RequestCommand::Clear, now),
+    )
+    .unwrap();
+    let text = fs::read_to_string(&req_path).unwrap();
     let request = state::parse_request(&text).unwrap();
     assert_eq!(request.id, "req-1");
     assert_eq!(request.command, RequestCommand::Clear);
-    assert!(state::parse_request("id\nbogus\n").is_none());
-    assert!(state::parse_request("\nclear\n").is_none());
+    assert_eq!(request.submitted_ms, now);
+    assert!(state::request_is_fresh(&request, now + 1_000));
+    assert!(!state::request_is_fresh(
+        &request,
+        now + state::REQUEST_MAX_AGE_MS + 1
+    ));
+    // Future timestamps beyond clock skew are rejected.
+    assert!(!state::request_is_fresh(
+        &request,
+        now.saturating_sub(10_000)
+    ));
+    assert!(state::parse_request("id\nbogus\n1\n").is_none());
+    assert!(state::parse_request("\nclear\n1\n").is_none());
+    assert!(state::parse_request("id\nclear\n").is_none());
     assert!(state::parse_request("").is_none());
 
+    // Concurrent requests live in separate per-id files and do not overwrite.
+    let second_path = paths.request_for("req-2");
+    state::write_atomic(
+        &second_path,
+        &state::render_request("req-2", RequestCommand::Once, now),
+    )
+    .unwrap();
+    let pending = paths.pending_requests();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.contains(&req_path));
+    assert!(pending.contains(&second_path));
+
     state::write_result(&paths, "req-1", true, "policy cleared\nmulti").unwrap();
-    let text = fs::read_to_string(paths.result()).unwrap();
+    let text = fs::read_to_string(paths.result_for("req-1")).unwrap();
     let (id, ok, message) = state::parse_result(&text).unwrap();
     assert_eq!(id, "req-1");
     assert!(ok);
     assert_eq!(message, "policy cleared multi");
     state::write_result(&paths, "req-2", false, "boom").unwrap();
-    let text = fs::read_to_string(paths.result()).unwrap();
+    let text = fs::read_to_string(paths.result_for("req-2")).unwrap();
     let (id, ok, message) = state::parse_result(&text).unwrap();
     assert_eq!(id, "req-2");
     assert!(!ok);
     assert_eq!(message, "boom");
+    assert_eq!(paths.pending_results().len(), 2);
 
     let status = Status {
         pid: 42,
@@ -1001,6 +1032,17 @@ fn state_files_requests_and_status_roundtrip() {
     status.write(&paths).unwrap();
     let parsed = Status::read(&paths).unwrap();
     assert_eq!(parsed, status);
+}
+
+#[test]
+fn once_refuses_when_paused_without_daemon() {
+    let dir = Fixture::new("once-paused");
+    let paths = Paths::new(&dir.0);
+    paths.set_paused().unwrap();
+    // No daemon is running and no kernel access is needed: the persistent
+    // pause marker alone must reject --once before any direct apply path.
+    assert_eq!(command_once(&paths), ExitCode::FAILURE);
+    assert!(paths.pending_requests().is_empty());
 }
 
 #[test]
@@ -1260,13 +1302,21 @@ mod device {
             .expect("second restored apply");
         assert_eq!(restored_again, first);
 
+        let send = |id: &str, command: RequestCommand| {
+            state::write_atomic(
+                &paths.request_for(id),
+                &state::render_request(id, command, state::now_ms()),
+            )
+            .unwrap();
+        };
         let wait_reply = |id: &str| -> (bool, String) {
             let deadline = Instant::now() + Duration::from_secs(5);
+            let result_path = paths.result_for(id);
             loop {
-                if let Ok(text) = fs::read_to_string(paths.result()) {
+                if let Ok(text) = fs::read_to_string(&result_path) {
                     if let Some((reply_id, ok, message)) = state::parse_result(&text) {
                         if reply_id == id {
-                            let _ = fs::remove_file(paths.result());
+                            let _ = fs::remove_file(&result_path);
                             return (ok, message);
                         }
                     }
@@ -1280,7 +1330,7 @@ mod device {
         };
 
         // Control request: clear pauses management and keeps the table empty.
-        state::write_atomic(&paths.request(), "c1\nclear\n").unwrap();
+        send("c1", RequestCommand::Clear);
         let cleared_req = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("clear request apply");
@@ -1296,15 +1346,38 @@ mod device {
         fs::write(&config_path, r#"{"scope":{}}"#).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(800)).is_err());
 
-        // One-shot sync is rejected while paused.
-        state::write_atomic(&paths.request(), "o1\nonce\n").unwrap();
+        // Concurrent requests each get their own reply: a queued once is
+        // rejected while clear still succeeds.
+        let batch_now = state::now_ms();
+        state::write_atomic(
+            &paths.request_for("c2"),
+            &state::render_request("c2", RequestCommand::Clear, batch_now),
+        )
+        .unwrap();
+        state::write_atomic(
+            &paths.request_for("o1"),
+            &state::render_request("o1", RequestCommand::Once, batch_now + 1),
+        )
+        .unwrap();
+        let cleared_again_req = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("concurrent clear apply");
+        assert!(cleared_again_req.is_empty());
+        let (ok, message) = wait_reply("c2");
+        assert!(ok, "{message}");
         let (ok, message) = wait_reply("o1");
+        assert!(!ok);
+        assert!(message.contains("paused"), "{message}");
+
+        // One-shot sync is rejected while paused.
+        send("o1b", RequestCommand::Once);
+        let (ok, message) = wait_reply("o1b");
         assert!(!ok);
         assert!(message.contains("paused"), "{message}");
 
         // Resume applies the current config again and clears the pause marker.
         fs::write(&config_path, &doc).unwrap();
-        state::write_atomic(&paths.request(), "r1\nresume\n").unwrap();
+        send("r1", RequestCommand::Resume);
         let resumed = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("resume apply");
@@ -1314,10 +1387,31 @@ mod device {
         assert!(!paths.is_paused());
 
         // Sync request while running replies success even when unchanged.
-        state::write_atomic(&paths.request(), "o2\nonce\n").unwrap();
+        send("o2", RequestCommand::Once);
         let (ok, message) = wait_reply("o2");
         assert!(ok, "{message}");
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // Two concurrent once requests both receive replies after one sync.
+        send("o3", RequestCommand::Once);
+        send("o4", RequestCommand::Once);
+        let (ok, message) = wait_reply("o3");
+        assert!(ok, "{message}");
+        let (ok, message) = wait_reply("o4");
+        assert!(ok, "{message}");
+
+        // A stale request (older than the freshness window) is ignored.
+        state::write_atomic(
+            &paths.request_for("old"),
+            &state::render_request(
+                "old",
+                RequestCommand::Resume,
+                state::now_ms().saturating_sub(state::REQUEST_MAX_AGE_MS + 5_000),
+            ),
+        )
+        .unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
+        assert!(!paths.result_for("old").exists());
 
         // The loop stops via its own flag without process-wide signals.
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1336,6 +1430,13 @@ mod device {
         fs::create_dir_all(&module_dir).unwrap();
         let paths = Paths::new(module_dir);
         paths.set_paused().unwrap();
+        // A resume request left behind by an earlier daemon instance must not
+        // be replayed when the daemon starts.
+        state::write_atomic(
+            &paths.request_for("stale"),
+            &state::render_request("stale", RequestCommand::Resume, state::now_ms()),
+        )
+        .unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let roots = vec![root];
         let stop = Arc::new(AtomicBool::new(false));
@@ -1440,7 +1541,11 @@ mod device {
         );
 
         // Enter paused state, then simulate an external write during pause.
-        state::write_atomic(&paths.request(), "pc1\nclear\n").unwrap();
+        state::write_atomic(
+            &paths.request_for("pc1"),
+            &state::render_request("pc1", RequestCommand::Clear, state::now_ms()),
+        )
+        .unwrap();
         let paused_clear = rx
             .recv_timeout(Duration::from_secs(3))
             .expect("pause clear");

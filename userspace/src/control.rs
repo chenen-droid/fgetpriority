@@ -51,11 +51,18 @@ fn unique_id() -> String {
 }
 
 /// Send a control request to the running daemon and wait for its reply.
+/// Each request uses its own files so concurrent CLI calls cannot overwrite
+/// or consume each other's requests and replies.
 pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, String> {
     let pid = daemon_pid(paths).ok_or_else(|| "daemon is not running".to_string())?;
     let id = unique_id();
-    state::write_atomic(&paths.request(), &format!("{id}\n{}\n", command.as_str()))
-        .map_err(|e| format!("cannot write control request: {e}"))?;
+    let request_path = paths.request_for(&id);
+    let result_path = paths.result_for(&id);
+    state::write_atomic(
+        &request_path,
+        &state::render_request(&id, command, state::now_ms()),
+    )
+    .map_err(|e| format!("cannot write control request: {e}"))?;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -63,7 +70,7 @@ pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, St
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
-                let _ = fs::remove_file(paths.request());
+                let _ = fs::remove_file(&request_path);
                 return Err("daemon exited before handling the request".to_string());
             }
         }
@@ -75,16 +82,18 @@ pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, St
 
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     loop {
-        if let Ok(text) = fs::read_to_string(paths.result()) {
+        if let Ok(text) = fs::read_to_string(&result_path) {
             if let Some((reply_id, ok, message)) = state::parse_result(&text) {
                 if reply_id == id {
-                    let _ = fs::remove_file(paths.result());
+                    let _ = fs::remove_file(&result_path);
                     return if ok { Ok(message) } else { Err(message) };
                 }
             }
         }
         if Instant::now() >= deadline {
-            let _ = fs::remove_file(paths.request());
+            // Only clean up our own request; never touch another caller's.
+            let _ = fs::remove_file(&request_path);
+            let _ = fs::remove_file(&result_path);
             return Err("timed out waiting for daemon reply".to_string());
         }
         thread::sleep(Duration::from_millis(25));

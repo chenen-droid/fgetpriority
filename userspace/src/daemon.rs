@@ -323,16 +323,56 @@ fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     }
 }
 
-fn take_request(paths: &Paths) -> Option<state::Request> {
-    let text = fs::read_to_string(paths.request()).ok()?;
-    let _ = fs::remove_file(paths.request());
-    match state::parse_request(&text) {
-        Some(request) => Some(request),
-        None => {
-            eprintln!("fgp-sync: ignoring malformed control request");
-            None
+/// Remove all control files left over from a previous daemon instance.
+/// The lock guarantees no live daemon owns them; replaying an old request
+/// (for example a resume queued before a crash) could undo a later --clear.
+fn purge_control_files(paths: &Paths) {
+    for path in paths
+        .pending_requests()
+        .into_iter()
+        .chain(paths.pending_results())
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn cleanup_old_results(paths: &Paths) {
+    for path in paths.pending_results() {
+        let stale = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(60));
+        if stale {
+            let _ = fs::remove_file(path);
         }
     }
+}
+
+fn take_requests(paths: &Paths) -> Vec<state::Request> {
+    let now = state::now_ms();
+    let mut requests = Vec::new();
+    for path in paths.pending_requests() {
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+        };
+        let _ = fs::remove_file(&path);
+        match state::parse_request(&text) {
+            Some(request) if state::request_is_fresh(&request, now) => requests.push(request),
+            Some(_) => eprintln!("fgp-sync: ignoring stale control request"),
+            None => eprintln!("fgp-sync: ignoring malformed control request"),
+        }
+    }
+    requests.sort_by(|a, b| {
+        a.submitted_ms
+            .cmp(&b.submitted_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    requests
 }
 
 fn save_status(paths: &Paths, status: &mut Status) {
@@ -396,6 +436,7 @@ fn run_loop(
     stop: &AtomicBool,
     timings: Timings,
 ) -> io::Result<()> {
+    purge_control_files(paths);
     let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
     let mut paused = paths.is_paused();
@@ -406,7 +447,7 @@ fn run_loop(
     let mut pending_sync = !paused;
     let mut failed = false;
     let mut next_check = Instant::now();
-    let mut reply_after_sync: Option<String> = None;
+    let mut reply_after_sync: Vec<String> = Vec::new();
     let mut query_supported = true;
     let mut observed: Option<PolicyState> = None;
     let mut package_cache = PackageCache::default();
@@ -419,7 +460,8 @@ fn run_loop(
     save_status(paths, &mut status);
 
     while !stop.load(Ordering::SeqCst) {
-        if let Some(request) = take_request(paths) {
+        cleanup_old_results(paths);
+        for request in take_requests(paths) {
             match request.command {
                 RequestCommand::Clear => {
                     let mut ok = true;
@@ -436,7 +478,9 @@ fn run_loop(
                             pending_sync = false;
                             watcher = None;
                             guard = Guard::default();
-                            reply_after_sync = None;
+                            for id in reply_after_sync.drain(..) {
+                                write_reply(paths, &id, false, "superseded by clear request");
+                            }
                             match apply(&[]) {
                                 Ok(()) => {
                                     paused_cleared = true;
@@ -466,7 +510,6 @@ fn run_loop(
                         }
                     }
                     write_reply(paths, &request.id, ok, &message);
-                    continue;
                 }
                 RequestCommand::Resume => match paths.clear_paused() {
                     Ok(()) => {
@@ -477,7 +520,7 @@ fn run_loop(
                         pending_sync = true;
                         failed = false;
                         next_check = Instant::now();
-                        reply_after_sync = Some(request.id.clone());
+                        reply_after_sync.push(request.id.clone());
                         set_status(
                             paths,
                             &mut status,
@@ -490,7 +533,6 @@ fn run_loop(
                         let message = format!("cannot clear paused state: {e}");
                         write_reply(paths, &request.id, false, &message);
                         set_status(paths, &mut status, "error", &message, paused);
-                        continue;
                     }
                 },
                 RequestCommand::Once => {
@@ -505,7 +547,7 @@ fn run_loop(
                         pending_sync = true;
                         failed = false;
                         next_check = Instant::now();
-                        reply_after_sync = Some(request.id.clone());
+                        reply_after_sync.push(request.id.clone());
                     }
                 }
             }
@@ -666,7 +708,7 @@ fn run_loop(
                         record_kernel_state(&query, &mut query_supported, &mut observed);
                     }
                     set_status(paths, &mut status, name, &message, false);
-                    if let Some(id) = reply_after_sync.take() {
+                    for id in reply_after_sync.drain(..) {
                         write_reply(paths, &id, true, &message);
                     }
                 }
@@ -678,7 +720,7 @@ fn run_loop(
                     let message = e.to_string();
                     eprintln!("fgp-sync: sync failed, retrying: {message}");
                     set_status(paths, &mut status, "error", &message, false);
-                    if let Some(id) = reply_after_sync.take() {
+                    for id in reply_after_sync.drain(..) {
                         write_reply(paths, &id, false, &message);
                     }
                 }

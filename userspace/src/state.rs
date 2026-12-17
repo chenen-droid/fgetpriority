@@ -6,6 +6,18 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MODULE_DIR: &str = "/data/adb/modules/fgetpriority";
+/// Control requests older than this are considered abandoned and ignored.
+pub const REQUEST_MAX_AGE_MS: u64 = 30_000;
+
+const REQUEST_PREFIX: &str = "fgp-sync.request.";
+const RESULT_PREFIX: &str = "fgp-sync.result.";
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -34,12 +46,36 @@ impl Paths {
         self.dir.join("fgp-sync.paused")
     }
 
-    pub fn request(&self) -> PathBuf {
-        self.dir.join("fgp-sync.request")
+    pub fn request_for(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{REQUEST_PREFIX}{id}"))
     }
 
-    pub fn result(&self) -> PathBuf {
-        self.dir.join("fgp-sync.result")
+    pub fn result_for(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{RESULT_PREFIX}{id}"))
+    }
+
+    fn files_with_prefix(&self, prefix: &str) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(prefix))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        files
+    }
+
+    pub fn pending_requests(&self) -> Vec<PathBuf> {
+        self.files_with_prefix(REQUEST_PREFIX)
+    }
+
+    pub fn pending_results(&self) -> Vec<PathBuf> {
+        self.files_with_prefix(RESULT_PREFIX)
     }
 
     pub fn status(&self) -> PathBuf {
@@ -119,19 +155,32 @@ impl RequestCommand {
 pub struct Request {
     pub id: String,
     pub command: RequestCommand,
+    pub submitted_ms: u64,
+}
+
+pub fn render_request(id: &str, command: RequestCommand, submitted_ms: u64) -> String {
+    format!("{id}\n{}\n{submitted_ms}\n", command.as_str())
 }
 
 pub fn parse_request(text: &str) -> Option<Request> {
     let mut lines = text.lines();
     let id = lines.next()?.trim();
     let command = RequestCommand::parse(lines.next()?.trim())?;
+    let submitted_ms: u64 = lines.next()?.trim().parse().ok()?;
     if id.is_empty() {
         return None;
     }
     Some(Request {
         id: id.to_string(),
         command,
+        submitted_ms,
     })
+}
+
+pub fn request_is_fresh(request: &Request, now_ms: u64) -> bool {
+    // Reject abandoned requests and timestamps from the future (clock change).
+    now_ms.saturating_sub(request.submitted_ms) <= REQUEST_MAX_AGE_MS
+        && request.submitted_ms <= now_ms.saturating_add(5_000)
 }
 
 pub fn parse_result(text: &str) -> Option<(String, bool, String)> {
@@ -226,7 +275,7 @@ impl Status {
 pub fn write_result(paths: &Paths, id: &str, ok: bool, message: &str) -> io::Result<()> {
     let status = if ok { "ok" } else { "error" };
     write_atomic(
-        &paths.result(),
+        &paths.result_for(id),
         &format!("{id}\n{status} {}\n", clean_message(message)),
     )
 }

@@ -343,6 +343,13 @@ done:;
 #ifdef MODULE
 	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
+	/*
+	 * Hooks in this module are reached through patched syscall branches that
+	 * hold no module reference. Pin the module so rmmod cannot free code an
+	 * in-flight syscall may still execute; updates/removal take effect after
+	 * a reboot.
+	 */
+	try_module_get(THIS_MODULE);
 #endif
 	pr_info("init: ok!\n");
 	return ret;
@@ -351,18 +358,17 @@ done:;
 static void __exit fgetpriority_exit(void)
 {
 #ifdef MODULE
-	fgp_policy_exit();
-	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
-	pr_info("kobject_add ret: %d\n", ret);
-	if (ret)
-		panic("kobj add failed!\n");
-
 	int r = getpriority_hook_exit();
 	if (r)
-		pr_info("%s: ret: %d \n", __func__, r);
+		pr_err("%s: hook cleanup incomplete: %d\n", __func__, r);
 
 	getpriority_kp_exit();
-	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");
+	fgp_policy_exit();
+
+	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
+	if (ret)
+		pr_err("%s: kobject_add failed: %d\n", __func__, ret);
+
 	pr_info("exit: Goodbye!\n");
 	return;
 

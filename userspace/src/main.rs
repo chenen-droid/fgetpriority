@@ -160,6 +160,12 @@ fn run_once_direct(dump: bool) -> ExitCode {
 }
 
 fn command_once(paths: &Paths) -> ExitCode {
+    // The pause marker is persistent and authoritative even when no daemon is
+    // running; --once must never bypass it with a direct kernel write.
+    if paths.is_paused() {
+        eprintln!("fgp-sync: management is paused (use --resume to resume)");
+        return ExitCode::FAILURE;
+    }
     if control::daemon_pid(paths).is_some() {
         match control::send_request(paths, RequestCommand::Once) {
             Ok(message) => {
