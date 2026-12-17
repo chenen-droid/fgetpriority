@@ -2,6 +2,7 @@
 PATH=/data/adb/ksu/bin:$PATH
 MODDIR=${0%/*}
 KO="$MODDIR/ko/fgetpriority.ko"
+SYNC="$MODDIR/bin/fgp-sync"
 
 kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
 echo 1 > /proc/sys/kernel/kptr_restrict
@@ -13,5 +14,9 @@ if lsmod | grep -q fgetpriority; then
 fi
 
 if ! insmod "$KO" kallsyms_lookup_name_fn="$addr" ; then
-	ksud insmod "$KO" kallsyms_lookup_name_fn="$addr"
+	ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" || exit 1
+fi
+
+if [ -x "$SYNC" ] && lsmod | grep -q fgetpriority; then
+	"$SYNC" --daemon >/dev/null 2>&1 &
 fi

@@ -55,15 +55,15 @@ static __always_inline bool getpriority_should_swap(int who)
 		     caller_appid > MAX_APP_PROCESS_UID))
 		return false;
 
-	/*
-	 * Isolated-process UIDs (90000-99999) and other special ranges are
-	 * not package UIDs, so hiding them protects nothing and only breaks
-	 * processes probing their own isolated services. It also fingerprints
-	 * the module through priority-syscall consistency checks.
-	 */
 	if (unlikely(target_appid < MIN_APP_PROCESS_UID ||
 		     target_appid > MAX_APP_PROCESS_UID))
 		return false;
 
-	return true;
+	/*
+	 * HMA-OSS resolves which app UIDs a caller must not see into pairs;
+	 * with no policy loaded this fails open, so a sweep sees a normal
+	 * system instead of every app UID returning ESRCH.
+	 */
+	return fgp_policy_should_hide((unsigned int)caller_appid,
+				      (unsigned int)target_appid);
 }

@@ -300,6 +300,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 
 #include "arch.h"
 #include "arm64_branch_patch.h"
+#include "policy.c"
 #include "routine.h"
 #include "routine_kp.c"
 #include "routine_raw.c"
@@ -313,7 +314,11 @@ static int __init fgetpriority_init(void)
 	if (err)
 		return err;
 #endif
-	int ret = getpriority_hook_init();
+	int ret = fgp_policy_init();
+	if (ret)
+		return ret;
+
+	ret = getpriority_hook_init();
 	pr_info("init: ret: %d\n", ret);
 	if (!ret)
 		goto done;
@@ -331,6 +336,7 @@ static int __init fgetpriority_init(void)
 		goto done;
 	}
 #endif
+	fgp_policy_exit();
 	return ret;
 
 done:;
@@ -345,6 +351,7 @@ done:;
 static void __exit fgetpriority_exit(void)
 {
 #ifdef MODULE
+	fgp_policy_exit();
 	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
 	pr_info("kobject_add ret: %d\n", ret);
 	if (ret)
