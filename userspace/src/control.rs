@@ -2,6 +2,7 @@
 //! CLI-side helpers for talking to the running daemon.
 use crate::state::{self, Paths, RequestCommand};
 use std::fs;
+#[cfg(unix)]
 use std::io;
 use std::thread;
 use std::time::{Duration, Instant};

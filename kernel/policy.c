@@ -32,6 +32,7 @@ static void *fgp_staging;
 static unsigned int fgp_staging_total;
 static unsigned int fgp_staging_len;
 static bool fgp_staging_active;
+static unsigned long long fgp_generation;
 
 static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 {
@@ -199,6 +200,7 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 
 	old = rcu_access_pointer(fgp_active_policy);
 	rcu_assign_pointer(fgp_active_policy, new_policy);
+	fgp_generation++;
 	mutex_unlock(&fgp_policy_lock);
 
 	if (old) {
@@ -209,10 +211,45 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 	return 0;
 }
 
+static int fgp_cmd_get_state(struct sk_buff *skb, struct genl_info *info)
+{
+	struct fgp_state state;
+	struct fgp_policy *policy;
+	struct sk_buff *reply;
+	void *hdr;
+
+	if (fgp_genl_version_ok(info))
+		return -EPROTONOSUPPORT;
+
+	mutex_lock(&fgp_policy_lock);
+	policy = rcu_access_pointer(fgp_active_policy);
+	state.generation = fgp_generation;
+	state.count = policy ? policy->count : 0;
+	state.reserved = 0;
+	mutex_unlock(&fgp_policy_lock);
+
+	reply = genlmsg_new(nla_total_size(sizeof(state)), GFP_KERNEL);
+	if (!reply)
+		return -ENOMEM;
+	hdr = genlmsg_put_reply(reply, info, &fgp_genl_family, 0,
+				FGP_CMD_GET_STATE);
+	if (!hdr) {
+		nlmsg_free(reply);
+		return -EMSGSIZE;
+	}
+	if (nla_put(reply, FGP_ATTR_STATE, sizeof(state), &state)) {
+		nlmsg_free(reply);
+		return -EMSGSIZE;
+	}
+	genlmsg_end(reply, hdr);
+	return genlmsg_reply(reply, info);
+}
+
 static const struct genl_ops fgp_genl_ops[] = {
 	{ .cmd = FGP_CMD_RESET, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_reset },
 	{ .cmd = FGP_CMD_CHUNK, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_chunk },
 	{ .cmd = FGP_CMD_COMMIT, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_commit },
+	{ .cmd = FGP_CMD_GET_STATE, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_get_state },
 };
 
 static struct genl_family fgp_genl_family = {

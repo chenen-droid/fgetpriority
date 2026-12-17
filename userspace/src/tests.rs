@@ -1360,6 +1360,108 @@ mod device {
     }
 
     #[test]
+    fn daemon_uses_kernel_state_generation_to_skip_rewrite_and_repair_drift() {
+        use crate::daemon;
+        use crate::netlink::PolicyState;
+        use std::sync::Mutex;
+        let dir = Fixture::new("generation");
+        let root = dir.0.join("misc");
+        let config_dir = root.join("hide_my_applist_test");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), r#"{"scope":{}}"#).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
+        let kernel = Arc::new(Mutex::new(PolicyState {
+            generation: 0,
+            count: 0,
+        }));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let roots = vec![root];
+        let paths_thread = paths.clone();
+        let stop_thread = stop.clone();
+        let kernel_apply = kernel.clone();
+        let kernel_query = kernel.clone();
+        let handle = std::thread::spawn(move || {
+            daemon::run_loop_for_test_with_query(
+                &roots,
+                &paths_thread,
+                &stop_thread,
+                move |pairs| {
+                    let mut state = kernel_apply.lock().unwrap();
+                    state.generation += 1;
+                    state.count = pairs.len() as u32;
+                    tx.send(pairs.to_vec())
+                        .map_err(|_| io::Error::other("closed"))?;
+                    Ok(())
+                },
+                move || Ok(*kernel_query.lock().unwrap()),
+                Duration::from_millis(200),
+            )
+        });
+
+        // Initial empty-scope clear writes generation 1 with count 0.
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial clear");
+        assert!(first.is_empty());
+        assert_eq!(
+            *kernel.lock().unwrap(),
+            PolicyState {
+                generation: 1,
+                count: 0
+            }
+        );
+        // Multiple periods pass without a rewrite while state is unchanged.
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err());
+        assert_eq!(
+            *kernel.lock().unwrap(),
+            PolicyState {
+                generation: 1,
+                count: 0
+            }
+        );
+        // Simulate an external commit: generation and count both change.
+        *kernel.lock().unwrap() = PolicyState {
+            generation: 2,
+            count: 5,
+        };
+        let repaired = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("drift repair");
+        assert!(repaired.is_empty());
+        assert_eq!(
+            *kernel.lock().unwrap(),
+            PolicyState {
+                generation: 3,
+                count: 0
+            }
+        );
+
+        // Enter paused state, then simulate an external write during pause.
+        state::write_atomic(&paths.request(), "pc1\nclear\n").unwrap();
+        let paused_clear = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("pause clear");
+        assert!(paused_clear.is_empty());
+        assert!(paths.is_paused());
+        let current = *kernel.lock().unwrap();
+        *kernel.lock().unwrap() = PolicyState {
+            generation: current.generation + 1,
+            count: 3,
+        };
+        let paused_repair = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("paused drift repair");
+        assert!(paused_repair.is_empty());
+        assert_eq!(kernel.lock().unwrap().count, 0);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn wait_returns_promptly_with_no_events() {
         let dir = Fixture::new("timeout");
         let root = dir.0.join("misc");

@@ -12,6 +12,7 @@
 enum {
 	FGP_ATTR_UNSPEC,
 	FGP_ATTR_BLOB,
+	FGP_ATTR_STATE,
 	__FGP_ATTR_MAX,
 };
 #define FGP_ATTR_MAX (__FGP_ATTR_MAX - 1)
@@ -21,6 +22,7 @@ enum {
 	FGP_CMD_RESET,
 	FGP_CMD_CHUNK,
 	FGP_CMD_COMMIT,
+	FGP_CMD_GET_STATE,
 	__FGP_CMD_MAX,
 };
 #define FGP_CMD_MAX (__FGP_CMD_MAX - 1)
@@ -40,6 +42,13 @@ struct fgp_reset {
 struct fgp_chunk_hdr {
 	unsigned int offset;
 	unsigned int len;
+};
+
+/* Reply payload for FGP_CMD_GET_STATE; generation increments on every commit. */
+struct fgp_state {
+	unsigned long long generation;
+	unsigned int count;
+	unsigned int reserved;
 };
 
 #endif /* __FGP_POLICY_UAPI_H */

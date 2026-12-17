@@ -2,7 +2,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 use crate::config;
 use crate::guard::{Action, Guard, Observation, CONFIRM};
-use crate::netlink;
+use crate::netlink::{self, PolicyState};
 use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
@@ -42,6 +42,27 @@ fn install_signals() {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Timings {
+    periodic: Duration,
+    retry: Duration,
+    debounce: Duration,
+    wait_slice: Duration,
+    confirm: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            periodic: PERIODIC,
+            retry: RETRY,
+            debounce: DEBOUNCE,
+            wait_slice: WAIT_SLICE,
+            confirm: CONFIRM,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn run_loop_for_test(
     roots: &[PathBuf],
@@ -49,7 +70,59 @@ pub(crate) fn run_loop_for_test(
     stop: &AtomicBool,
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
 ) -> io::Result<()> {
-    run_loop(roots, paths, apply, stop)
+    run_loop(
+        roots,
+        paths,
+        apply,
+        || {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no kernel state query",
+            ))
+        },
+        stop,
+        Timings::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_loop_for_test_with_query(
+    roots: &[PathBuf],
+    paths: &Paths,
+    stop: &AtomicBool,
+    apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
+    query: impl Fn() -> io::Result<PolicyState>,
+    periodic: Duration,
+) -> io::Result<()> {
+    let timings = Timings {
+        periodic,
+        retry: Duration::from_millis(100),
+        debounce: Duration::from_millis(40),
+        wait_slice: Duration::from_millis(40),
+        confirm: Duration::from_millis(20),
+    };
+    run_loop(roots, paths, apply, query, stop, timings)
+}
+
+fn record_kernel_state(
+    query: &impl Fn() -> io::Result<PolicyState>,
+    supported: &mut bool,
+    observed: &mut Option<PolicyState>,
+) {
+    if !*supported {
+        return;
+    }
+    match query() {
+        Ok(state) => *observed = Some(state),
+        Err(e) => {
+            eprintln!("fgp-sync: kernel state query failed: {e}");
+            if e.kind() == io::ErrorKind::Unsupported {
+                *supported = false;
+                eprintln!("fgp-sync: falling back to periodic policy rewrite");
+            }
+            *observed = None;
+        }
+    }
 }
 
 enum LockState {
@@ -243,14 +316,23 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
         }
     };
     install_signals();
-    run_loop(roots, paths, netlink::push_policy, &STOP)
+    run_loop(
+        roots,
+        paths,
+        netlink::push_policy,
+        netlink::query_state,
+        &STOP,
+        Timings::default(),
+    )
 }
 
 fn run_loop(
     roots: &[PathBuf],
     paths: &Paths,
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
+    query: impl Fn() -> io::Result<PolicyState>,
     stop: &AtomicBool,
+    timings: Timings,
 ) -> io::Result<()> {
     let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
@@ -263,6 +345,8 @@ fn run_loop(
     let mut failed = false;
     let mut next_check = Instant::now();
     let mut reply_after_sync: Option<String> = None;
+    let mut query_supported = true;
+    let mut observed: Option<PolicyState> = None;
     let mut status = Status {
         pid: std::process::id(),
         paused,
@@ -294,18 +378,28 @@ fn run_loop(
                                 Ok(()) => {
                                     paused_cleared = true;
                                     message = "policy cleared; management paused".to_string();
+                                    record_kernel_state(
+                                        &query,
+                                        &mut query_supported,
+                                        &mut observed,
+                                    );
                                     set_status(paths, &mut status, "paused", &message, true);
                                 }
                                 Err(e) => {
                                     ok = false;
+                                    observed = None;
                                     message =
                                         format!("management paused, but clearing failed: {e}");
                                     set_status(paths, &mut status, "error", &message, true);
                                 }
                             }
                             eprintln!("fgp-sync: {message}");
-                            next_check =
-                                Instant::now() + if paused_cleared { PERIODIC } else { RETRY };
+                            next_check = Instant::now()
+                                + if paused_cleared {
+                                    timings.periodic
+                                } else {
+                                    timings.retry
+                                };
                         }
                     }
                     write_reply(paths, &request.id, ok, &message);
@@ -358,31 +452,80 @@ fn run_loop(
         }
 
         if paused {
-            if !paused_cleared && Instant::now() >= next_check {
-                match apply(&[]) {
-                    Ok(()) => {
-                        paused_cleared = true;
-                        failed = false;
-                        next_check = Instant::now() + PERIODIC;
-                        set_status(
-                            paths,
-                            &mut status,
-                            "paused",
-                            "policy cleared; management paused",
-                            true,
-                        );
+            if Instant::now() >= next_check {
+                if !paused_cleared {
+                    match apply(&[]) {
+                        Ok(()) => {
+                            paused_cleared = true;
+                            failed = false;
+                            record_kernel_state(&query, &mut query_supported, &mut observed);
+                            next_check = Instant::now() + timings.periodic;
+                            set_status(
+                                paths,
+                                &mut status,
+                                "paused",
+                                "policy cleared; management paused",
+                                true,
+                            );
+                        }
+                        Err(e) => {
+                            failed = true;
+                            observed = None;
+                            next_check = Instant::now() + timings.retry;
+                            let message = format!("clearing while paused failed: {e}");
+                            eprintln!("fgp-sync: {message}");
+                            set_status(paths, &mut status, "error", &message, true);
+                        }
                     }
-                    Err(e) => {
-                        failed = true;
-                        next_check = Instant::now() + RETRY;
-                        let message = format!("clearing while paused failed: {e}");
-                        eprintln!("fgp-sync: {message}");
-                        set_status(paths, &mut status, "error", &message, true);
+                } else if query_supported {
+                    match query() {
+                        Ok(state) => {
+                            if state.count != 0 {
+                                match apply(&[]) {
+                                    Ok(()) => {
+                                        record_kernel_state(
+                                            &query,
+                                            &mut query_supported,
+                                            &mut observed,
+                                        );
+                                        next_check = Instant::now() + timings.periodic;
+                                        set_status(
+                                            paths,
+                                            &mut status,
+                                            "paused",
+                                            "policy cleared; management paused",
+                                            true,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        observed = None;
+                                        next_check = Instant::now() + timings.retry;
+                                        let message = format!("clearing while paused failed: {e}");
+                                        eprintln!("fgp-sync: {message}");
+                                        set_status(paths, &mut status, "error", &message, true);
+                                    }
+                                }
+                            } else {
+                                observed = Some(state);
+                                next_check = Instant::now() + timings.periodic;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("fgp-sync: kernel state query failed: {e}");
+                            if e.kind() == io::ErrorKind::Unsupported {
+                                query_supported = false;
+                                eprintln!("fgp-sync: falling back to periodic policy rewrite");
+                            }
+                            observed = None;
+                            next_check = Instant::now() + timings.periodic;
+                        }
                     }
+                } else {
+                    next_check = Instant::now() + timings.periodic;
                 }
             }
             let remaining = next_check.saturating_duration_since(Instant::now());
-            sleep_interruptible(stop, remaining.min(WAIT_SLICE));
+            sleep_interruptible(stop, remaining.min(timings.wait_slice));
             continue;
         }
 
@@ -414,14 +557,15 @@ fn run_loop(
             let result = guard.process(
                 || observe(roots, &mut info, &mut issue),
                 |pairs| apply(pairs),
-                CONFIRM,
+                timings.confirm,
             );
             match result {
                 Ok(action) => {
                     last_stamp = Some(stamp);
                     failed = false;
                     pending_sync = false;
-                    next_check = Instant::now() + PERIODIC;
+                    next_check = Instant::now() + timings.periodic;
+                    let mutated = matches!(action, Action::Applied | Action::Cleared);
                     if let Some(info) = &info {
                         status.config_path = info.config_path.clone();
                         status.apps = info.apps;
@@ -455,6 +599,9 @@ fn run_loop(
                             "configuration still invalid or empty; already cleared".to_string(),
                         ),
                     };
+                    if mutated {
+                        record_kernel_state(&query, &mut query_supported, &mut observed);
+                    }
                     set_status(paths, &mut status, name, &message, false);
                     if let Some(id) = reply_after_sync.take() {
                         write_reply(paths, &id, true, &message);
@@ -463,7 +610,8 @@ fn run_loop(
                 Err(e) => {
                     failed = true;
                     pending_sync = false;
-                    next_check = Instant::now() + RETRY;
+                    next_check = Instant::now() + timings.retry;
+                    observed = None;
                     let message = e.to_string();
                     eprintln!("fgp-sync: sync failed, retrying: {message}");
                     set_status(paths, &mut status, "error", &message, false);
@@ -483,29 +631,75 @@ fn run_loop(
                 pending_sync = true;
                 continue;
             }
-            // Local inputs are unchanged; reconcile the kernel table in case an
-            // external process modified it while the daemon was not looking.
-            match guard.reconcile(|pairs| apply(pairs)) {
-                Ok(_) => {
-                    failed = false;
-                    next_check = Instant::now() + PERIODIC;
+            // Local inputs are unchanged. If the kernel exposes GET_STATE, only
+            // re-apply when its generation/count shows the table drifted;
+            // otherwise fall back to periodic policy rewrite.
+            let mut handled = false;
+            if query_supported {
+                match query() {
+                    Ok(state) => {
+                        let desired_len = guard.desired_len().unwrap_or(0);
+                        if observed == Some(state) && state.count as usize == desired_len {
+                            failed = false;
+                            next_check = Instant::now() + timings.periodic;
+                        } else {
+                            match guard.reconcile(|pairs| apply(pairs)) {
+                                Ok(_) => {
+                                    record_kernel_state(
+                                        &query,
+                                        &mut query_supported,
+                                        &mut observed,
+                                    );
+                                    failed = false;
+                                    next_check = Instant::now() + timings.periodic;
+                                }
+                                Err(e) => {
+                                    observed = None;
+                                    let message =
+                                        format!("periodic reconcile failed, retrying: {e}");
+                                    eprintln!("fgp-sync: {message}");
+                                    failed = true;
+                                    next_check = Instant::now() + timings.retry;
+                                    set_status(paths, &mut status, "error", &message, false);
+                                }
+                            }
+                        }
+                        handled = true;
+                    }
+                    Err(e) => {
+                        eprintln!("fgp-sync: kernel state query failed: {e}");
+                        if e.kind() == io::ErrorKind::Unsupported {
+                            query_supported = false;
+                            eprintln!("fgp-sync: falling back to periodic policy rewrite");
+                        }
+                        observed = None;
+                    }
                 }
-                Err(e) => {
-                    let message = format!("periodic reconcile failed, retrying: {e}");
-                    eprintln!("fgp-sync: {message}");
-                    failed = true;
-                    next_check = Instant::now() + RETRY;
-                    set_status(paths, &mut status, "error", &message, false);
+            }
+            if !handled {
+                match guard.reconcile(|pairs| apply(pairs)) {
+                    Ok(_) => {
+                        failed = false;
+                        next_check = Instant::now() + timings.periodic;
+                    }
+                    Err(e) => {
+                        observed = None;
+                        let message = format!("periodic reconcile failed, retrying: {e}");
+                        eprintln!("fgp-sync: {message}");
+                        failed = true;
+                        next_check = Instant::now() + timings.retry;
+                        set_status(paths, &mut status, "error", &message, false);
+                    }
                 }
             }
         }
 
         if let Some(w) = watcher.as_ref() {
             let remaining = next_check.saturating_duration_since(Instant::now());
-            let timeout = remaining.min(WAIT_SLICE);
+            let timeout = remaining.min(timings.wait_slice);
             match w.wait(timeout) {
                 Ok(Wake::Changed) => {
-                    sleep_interruptible(stop, DEBOUNCE);
+                    sleep_interruptible(stop, timings.debounce);
                     watcher = None;
                     pending_sync = true;
                     failed = false;
@@ -524,7 +718,7 @@ fn run_loop(
             }
         } else {
             let remaining = next_check.saturating_duration_since(Instant::now());
-            sleep_interruptible(stop, remaining.min(WAIT_SLICE));
+            sleep_interruptible(stop, remaining.min(timings.wait_slice));
         }
     }
     Ok(())

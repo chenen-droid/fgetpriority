@@ -277,7 +277,13 @@ fn print_status(paths: &Paths) {
         Err(ResolveError::Config(message)) => println!("config_now: invalid: {message}"),
         Err(ResolveError::Other(message)) => println!("config_now: unavailable: {message}"),
     }
-    println!("kernel_table: not queryable (no kernel status command)");
+    match netlink::query_state() {
+        Ok(state) => println!(
+            "kernel_state: generation={} count={}",
+            state.generation, state.count
+        ),
+        Err(e) => println!("kernel_state: unavailable ({e})"),
+    }
 }
 
 fn reset_sigpipe() {

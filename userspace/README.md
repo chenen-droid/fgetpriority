@@ -42,9 +42,9 @@ With no mode flag, `--once` is the default.
   daemon resets its cached state and applies the current configuration
   immediately; without a daemon the command applies once.
 - `--status`: read-only diagnostics: daemon running/pid, pause flag, last
-  stored sync result, current configuration classification. The kernel
-  table itself is not queryable because the kernel protocol currently has
-  no status command.
+  stored sync result, current configuration classification, and (when the
+  loaded kernel supports `FGP_CMD_GET_STATE`) the observed kernel table
+  generation and pair count.
 
 ### Exit status
 
@@ -119,9 +119,17 @@ empty table to override external writers.
 - **State safety**: after a failed submission (including a failed periodic
   reconciliation) the cached kernel state is treated as unknown and the
   revocation latch is released, so the next sync—and the 2 s retry—always
-  re-submits. The 30 s periodic reconciliation re-applies the last desired
-  table while management is active, so external writers cannot leave the
-  daemon's view diverged.
+  re-submits.
+- **Observed kernel state (GET_STATE)**: the kernel increments a 64-bit
+  `generation` on every accepted commit and exposes `generation` + active
+  `count` through `FGP_CMD_GET_STATE`. After each successful apply the daemon
+  records the observed generation/count. The 30 s periodic check then only
+  queries this state: if it matches and the count equals the desired table,
+  nothing is rewritten; if it drifted (external writer, kernel reload, count
+  mismatch), the daemon re-applies the desired table and records the new
+  generation. While paused, the same query detects a non-empty external
+  write and re-clears it. Kernels without `GET_STATE` (old `.ko`) fall back
+  to the previous periodic policy rewrite.
 - Single-instance locking via `fgp-sync.lock`; failure to acquire the lock
   exits with an error instead of running unlocked.
 - `SIGTERM`/`SIGINT` stop the daemon cleanly.

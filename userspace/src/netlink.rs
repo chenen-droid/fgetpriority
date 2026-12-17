@@ -11,10 +11,20 @@ pub const MAX_BYTES: usize = MAX_PAIRS * 8;
 const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
 const FGP_ATTR_BLOB: u16 = 1;
+const FGP_ATTR_STATE: u16 = 2;
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 const FGP_CMD_RESET: u8 = 1;
 const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+const FGP_CMD_GET_STATE: u8 = 4;
+const STATE_LEN: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyState {
+    pub generation: u64,
+    pub count: u32,
+}
 
 const NLMSG_HDRLEN: usize = 16;
 const GENL_HDRLEN: usize = 4;
@@ -148,6 +158,63 @@ fn parse_ack(reply: &[u8], seq: u32) -> Option<i32> {
         off += step;
     }
     None
+}
+
+fn encode_state_query(family: u16, seq: u32) -> Vec<u8> {
+    let msg_len = NLMSG_HDRLEN + GENL_HDRLEN;
+    let mut buf = vec![0u8; align4(msg_len)];
+    put_header(&mut buf, msg_len, family, NLM_F_REQUEST, seq);
+    buf[NLMSG_HDRLEN] = FGP_CMD_GET_STATE;
+    buf[NLMSG_HDRLEN + 1] = GENL_VERSION;
+    buf
+}
+
+/// Parse a GET_STATE reply. Returns Ok(None) when the datagram does not
+/// contain the state message (e.g. unrelated sequence), Ok(Some(state)) on a
+/// valid reply and Err(errno) for an NLMSG_ERROR response.
+fn parse_state_reply(reply: &[u8], family: u16, seq: u32) -> Result<Option<PolicyState>, i32> {
+    let mut off = 0;
+    while reply.len() - off >= NLMSG_HDRLEN {
+        let rem = &reply[off..];
+        let len = get_u32(rem, 0) as usize;
+        let msg_type = get_u16(rem, 4);
+        let msg_seq = get_u32(rem, 8);
+        if len < NLMSG_HDRLEN || len > rem.len() {
+            break;
+        }
+        if msg_type == NLMSG_ERROR && msg_seq == seq && len >= NLMSG_HDRLEN + 4 {
+            let err = get_u32(rem, NLMSG_HDRLEN) as i32;
+            if err != 0 {
+                return Err(err);
+            }
+        } else if msg_type == family && msg_seq == seq && len >= NLMSG_HDRLEN + GENL_HDRLEN {
+            let mut attr = NLMSG_HDRLEN + GENL_HDRLEN;
+            while len - attr >= NLA_HDRLEN {
+                let attr_len = get_u16(rem, attr) as usize;
+                if attr_len < NLA_HDRLEN || attr + attr_len > len {
+                    break;
+                }
+                let attr_type = get_u16(rem, attr + 2) & NLA_TYPE_MASK;
+                if attr_type == FGP_ATTR_STATE && attr_len >= NLA_HDRLEN + STATE_LEN {
+                    let data = &rem[attr + NLA_HDRLEN..attr + NLA_HDRLEN + STATE_LEN];
+                    let generation = u64::from_ne_bytes(data[0..8].try_into().unwrap());
+                    let count = u32::from_ne_bytes(data[8..12].try_into().unwrap());
+                    return Ok(Some(PolicyState { generation, count }));
+                }
+                let step = align4(attr_len);
+                if attr + step > len {
+                    break;
+                }
+                attr += step;
+            }
+        }
+        let step = align4(len);
+        if step > rem.len() {
+            break;
+        }
+        off += step;
+    }
+    Ok(None)
 }
 
 fn encode_pairs(pairs: &[Pair]) -> Vec<u8> {
@@ -347,13 +414,53 @@ mod socket {
             .map_err(|e| io::Error::new(e.kind(), format!("commit failed: {e}")))?;
         Ok(())
     }
+
+    pub fn query_state() -> io::Result<PolicyState> {
+        let sock =
+            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
+        let family = resolve_family(&sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
+        let seq = 2u32;
+        sock.send(&encode_state_query(family, seq))?;
+        let mut reply = [0u8; 8192];
+        for _ in 0..8 {
+            let n = sock.recv(&mut reply)?;
+            match parse_state_reply(&reply[..n], family, seq) {
+                Ok(Some(state)) => return Ok(state),
+                Ok(None) => continue,
+                Err(err) => {
+                    let code = err.saturating_neg();
+                    let e = io::Error::from_raw_os_error(code);
+                    if code == libc::EOPNOTSUPP || code == libc::EINVAL {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("kernel state query unavailable: {e}"),
+                        ));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no kernel state reply",
+        ))
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use socket::push_policy;
+pub use socket::{push_policy, query_state};
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "generic netlink requires Linux or Android",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn query_state() -> std::io::Result<PolicyState> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "generic netlink requires Linux or Android",
@@ -397,6 +504,41 @@ mod tests {
         let commit = encode_command(0x42, FGP_CMD_COMMIT, None, 100);
         assert_eq!(get_u32(&commit, 0), 20);
         assert_eq!(commit.len(), 20);
+
+        let state_query = encode_state_query(0x42, 101);
+        assert_eq!(get_u16(&state_query, 4), 0x42);
+        assert_eq!(get_u16(&state_query, 6), NLM_F_REQUEST);
+        assert_eq!(get_u32(&state_query, 8), 101);
+        assert_eq!(state_query[16], FGP_CMD_GET_STATE);
+        assert_eq!(state_query[17], GENL_VERSION);
+        assert_eq!(get_u32(&state_query, 0), 20);
+    }
+
+    #[test]
+    fn parses_state_reply_and_kernel_errors() {
+        let mut reply = vec![0u8; 40];
+        put_header(&mut reply, 40, 0x42, 0, 7);
+        reply[16] = FGP_CMD_GET_STATE;
+        reply[17] = GENL_VERSION;
+        put_u16(&mut reply, 20, 20);
+        put_u16(&mut reply, 22, FGP_ATTR_STATE);
+        reply[24..32].copy_from_slice(&9u64.to_ne_bytes());
+        reply[32..36].copy_from_slice(&187u32.to_ne_bytes());
+        assert_eq!(
+            parse_state_reply(&reply, 0x42, 7),
+            Ok(Some(PolicyState {
+                generation: 9,
+                count: 187
+            }))
+        );
+        assert_eq!(parse_state_reply(&reply, 0x42, 8), Ok(None));
+        assert_eq!(parse_state_reply(&reply, 0x43, 7), Ok(None));
+
+        let mut err = vec![0u8; 20];
+        put_header(&mut err, 20, NLMSG_ERROR, 0, 7);
+        put_u32(&mut err, 16, (-95i32) as u32);
+        assert_eq!(parse_state_reply(&err, 0x42, 7), Err(-95));
+        assert_eq!(parse_state_reply(&err, 0x42, 8), Ok(None));
     }
 
     #[test]

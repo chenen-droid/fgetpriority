@@ -96,6 +96,11 @@ impl Guard {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    pub fn desired_len(&self) -> Option<usize> {
+        self.desired.as_ref().map(Vec::len)
+    }
+
     /// Re-apply the last desired table so external writers (`--clear`, `--once`)
     /// cannot leave the kernel diverged from what this daemon last resolved.
     pub fn reconcile(&mut self, apply: impl FnOnce(&[Pair]) -> io::Result<()>) -> io::Result<bool> {
