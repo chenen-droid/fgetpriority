@@ -108,7 +108,10 @@ impl Guard {
                 Ok(true)
             }
             Err(e) => {
+                // External state is unknown now; release the revocation latch
+                // so the next process() actually submits the clear again.
                 self.applied = None;
+                self.invalid_latched = false;
                 Err(e)
             }
         }

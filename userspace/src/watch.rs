@@ -187,6 +187,9 @@ impl Watcher {
                     Scan::Reattach => return Ok(Wake::Reattach),
                     Scan::None => {}
                 }
+                if Instant::now() >= deadline {
+                    return Ok(Wake::Timeout);
+                }
             }
         }
     }

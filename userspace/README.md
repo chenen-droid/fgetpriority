@@ -18,21 +18,34 @@ The module ZIP workflow copies it to `module/bin/fgp-sync`.
 ## Usage
 
 ```sh
-fgp-sync [--once] [--dump] [--daemon] | --clear
+fgp-sync [--once | --dump | --daemon | --clear]
 ```
 
-`--once`, `--dump`, `--daemon` and `--clear` are mutually exclusive modes;
-combining them exits with a usage error. With no mode flag, `--once` is the
-default.
+The four modes are mutually exclusive; combining them exits with status 2.
+With no mode flag, `--once` is the default.
 
-- `--once`: resolve the configuration and upload the policy. If the
-  configuration is missing or malformed, an empty policy is uploaded to
-  revoke any stale rules.
+- `--once`: resolve the configuration and upload the policy. Missing,
+  malformed or empty configurations are confirmed after 300 ms before an
+  empty policy is uploaded to revoke stale rules.
 - `--dump`: read-only; print resolved `caller target` appId pairs without
-  uploading or clearing anything.
+  uploading, clearing or waiting for confirmation.
 - `--daemon`: keep watching the configuration and package database, and
   re-sync on changes.
-- `--clear`: upload an empty policy without reading any configuration.
+- `--clear`: **one-shot** upload of an empty policy without reading any
+  configuration. It is not a permanent off switch while a daemon is
+  running: a running daemon's 30 s reconciliation will restore the policy
+  resolved from a valid configuration (or re-clear while the configuration
+  is invalid). Stop the daemon first if the table must stay cleared.
+
+### Exit status
+
+- `--once`: 0 when the kernel table was updated successfully, including a
+  fail-open clear for a missing/malformed/empty configuration; 1 when
+  resolution, upload or clearing failed; 2 for usage errors.
+- `--dump`: 0 only when the configuration resolved successfully; 1 otherwise.
+- `--clear`: 0 when the empty table was accepted; 1 otherwise.
+- `--daemon`: 0 when an existing instance already holds the lock; 1 on lock
+  or fatal errors.
 
 ## Configuration states
 
@@ -51,24 +64,32 @@ The configuration is classified before touching the package database:
   boolean/list fields, `templates`, `ignoredPackagesForPresets`) must have
   the expected JSON types or the configuration is rejected as malformed.
 
-A failed clear or submission retries after 2 s. Repeated observations of the
-same invalid episode do not re-clear until a valid configuration returns.
+A failed clear or submission retries after 2 s. Event-driven observations of
+the same invalid episode are latched and do not re-clear until a valid
+configuration returns; the 30 s reconciliation still re-applies the desired
+empty table to override external writers.
 
 ## Daemon behavior
 
 - **Non-blocking inotify**: the event loop uses `poll` with a timeout and
-  never issues blocking reads. Unrelated files are filtered out; atomic
-  replacement, directory replacement and queue overflow trigger a fresh
-  watch. Watch registration failures are logged. If inotify cannot be
-  initialized, the daemon still performs the initial check and periodic
-  checks instead of skipping revocation.
+  never issues blocking reads; the read loop also checks the deadline during
+  event storms. Unrelated files are filtered out; atomic replacement,
+  directory replacement and queue overflow trigger a fresh watch. Watch
+  registration failures are logged. If inotify cannot be initialized, the
+  daemon still performs the initial check and periodic checks instead of
+  skipping revocation.
 - **Bounded resources**: parsed data is owned per sync cycle and dropped
   afterwards; file descriptors are owned by RAII. Policy building stops once
-  the unique pair count exceeds the kernel limit (`262144` pairs).
-- **State safety**: after a failed submission the cached kernel state is
-  treated as unknown so the next successful sync always re-submits. A 30 s
-  periodic reconciliation re-applies the last desired table so external
-  `--clear`/`--once` runs cannot leave the daemon's view diverged.
+  the unique pair count exceeds the kernel limit (`262144` pairs). Package
+  manager commands run without helper threads, use a 5 s hard timeout, cap
+  captured output, and require a successful exit code plus valid parsed
+  output before their data is accepted.
+- **State safety**: after a failed submission (including a failed periodic
+  reconciliation) the cached kernel state is treated as unknown and the
+  revocation latch is released, so the next sync—and the 2 s retry—always
+  re-submits. The 30 s periodic reconciliation re-applies the last desired
+  table so external `--clear`/`--once` runs cannot leave the daemon's view
+  diverged.
 - Single-instance locking via `/data/adb/modules/fgetpriority/fgp-sync.lock`;
   failure to acquire the lock exits with an error instead of running unlocked.
 - `SIGTERM`/`SIGINT` stop the daemon cleanly.

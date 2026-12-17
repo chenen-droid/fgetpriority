@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::config::PACKAGES_LIST;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
 
-const CMD_TIMEOUT: Duration = Duration::from_secs(5);
-const CMD_POLL: Duration = Duration::from_millis(20);
+const MAX_CMD_OUTPUT: usize = 16 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const CMD_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
@@ -79,36 +78,69 @@ impl PackageDb {
         !self.entries.is_empty()
     }
 
-    pub fn parse_cmd_uids(&mut self, bytes: &[u8]) {
+    /// Parse `cmd package list packages -U` output. Returns false without
+    /// modifying the database when any non-empty line is unrecognized.
+    pub fn parse_cmd_uids(&mut self, bytes: &[u8]) -> bool {
+        let mut parsed = Vec::new();
         for raw in bytes.split(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(raw);
-            let line = line.trim_end_matches('\r');
-            let Some(rest) = line.strip_prefix("package:") else {
+            let line = line.trim_end_matches('\r').trim();
+            if line.is_empty() {
                 continue;
+            }
+            let Some(rest) = line.strip_prefix("package:") else {
+                return false;
             };
             let Some((name, uid_part)) = rest.split_once(" uid:") else {
-                continue;
+                return false;
             };
-            let uid = uid_part
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            self.add(name, (uid % 100000) as u32);
+            let Some(uid_text) = uid_part.split_whitespace().next() else {
+                return false;
+            };
+            let Ok(uid) = uid_text.parse::<u64>() else {
+                return false;
+            };
+            if name.is_empty() {
+                return false;
+            }
+            parsed.push((name.to_string(), (uid % 100000) as u32));
         }
+        if parsed.is_empty() {
+            return false;
+        }
+        for (name, appid) in parsed {
+            self.add(&name, appid);
+        }
+        true
     }
 
-    pub fn parse_system_flags(&mut self, bytes: &[u8]) {
+    /// Parse `cmd package list packages -s` output. Returns false without
+    /// modifying the database when any non-empty line is unrecognized.
+    pub fn parse_system_flags(&mut self, bytes: &[u8]) -> bool {
+        let mut names = Vec::new();
         for raw in bytes.split(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(raw);
-            let line = line.trim_end_matches('\r');
-            let Some(name) = line.strip_prefix("package:") else {
+            let line = line.trim_end_matches('\r').trim();
+            if line.is_empty() {
                 continue;
+            }
+            let Some(name) = line.strip_prefix("package:") else {
+                return false;
             };
-            if let Some(&i) = self.index.get(name) {
+            if name.is_empty() {
+                return false;
+            }
+            names.push(name.to_string());
+        }
+        if names.is_empty() {
+            return false;
+        }
+        for name in names {
+            if let Some(&i) = self.index.get(&name) {
                 self.entries[i].system = true;
             }
         }
+        true
     }
 
     pub fn load_packages_file(&mut self, path: &Path) -> bool {
@@ -120,26 +152,29 @@ impl PackageDb {
 
     pub fn load_packages_cmd(&mut self) -> bool {
         match run_capture(&["package", "list", "packages", "-U"]) {
-            Some(out) => {
-                self.parse_cmd_uids(&out);
-                true
-            }
+            Some(out) => self.parse_cmd_uids(&out),
             None => false,
         }
     }
 
     pub fn load_system_flags(&mut self) -> bool {
         match run_capture(&["package", "list", "packages", "-s"]) {
-            Some(out) if !out.is_empty() => {
-                self.parse_system_flags(&out);
-                true
-            }
-            _ => false,
+            Some(out) => self.parse_system_flags(&out),
+            None => false,
         }
     }
 }
 
+/// Run a system command with a hard timeout, without spawning helper threads.
+/// Output is drained non-blockingly; once the child exits, whatever has been
+/// buffered is accepted even if a descendant still holds the pipe open.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::thread;
+    use std::time::Instant;
+
     let mut child = Command::new("/system/bin/cmd")
         .args(args)
         .stdin(Stdio::null())
@@ -147,37 +182,123 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let result = stdout.read_to_end(&mut buf).map(|_| buf).ok();
-        let _ = tx.send(result);
-    });
+    let stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
     let deadline = Instant::now() + CMD_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(CMD_POLL);
-            }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut status = match child.try_wait() {
+            Ok(status) => status,
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
+        };
+        let mut eof = false;
+        loop {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                if out.len() + (n as usize) > MAX_CMD_OUTPUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                out.extend_from_slice(&buf[..n as usize]);
+                continue;
+            }
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            let e = io::Error::last_os_error();
+            match e.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => break,
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
         }
-    };
-    let output = rx.recv_timeout(Duration::from_millis(500)).ok()??;
-    if !status.success() {
+        if status.is_none() {
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            };
+        }
+        if let Some(status) = status {
+            if !status.success() {
+                return None;
+            }
+            return Some(out);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if eof {
+            thread::sleep(remaining.min(CMD_POLL));
+        } else {
+            let ms = remaining
+                .min(CMD_POLL)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
+    let output = Command::new("/system/bin/cmd")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > MAX_CMD_OUTPUT {
         return None;
     }
-    Some(output)
+    Some(output.stdout)
 }
 
 /// Load packages from packages.list, falling back to `cmd package list -U`,

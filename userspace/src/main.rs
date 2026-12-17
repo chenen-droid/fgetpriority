@@ -12,15 +12,18 @@ mod sync;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod watch;
 
+use guard::CONFIRM;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use sync::ResolveError;
+use std::thread;
+use std::time::Duration;
+use sync::{ResolveError, Resolved};
 
-const USAGE: &str = "usage: fgp-sync [--once] [--dump] [--daemon] | --clear\n\
-  --clear   revoke all active rules without reading any configuration\n\
-  --once    resolve config and upload policy once (default)\n\
-  --dump    print resolved caller/target appId pairs\n\
+const USAGE: &str = "usage: fgp-sync [--once | --dump | --daemon | --clear]\n\
+  --clear   one-shot clear of the active table; a running daemon may re-apply its policy\n\
+  --once    resolve config and upload policy once (default); invalid/empty config clears stale rules\n\
+  --dump    read-only; print resolved caller/target appId pairs\n\
   --daemon  keep watching HMA-OSS config and re-sync";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,46 +60,87 @@ fn roots() -> Vec<PathBuf> {
     vec![PathBuf::from("/data/misc"), PathBuf::from("/data/system")]
 }
 
+fn needs_confirm(result: &Result<Resolved, ResolveError>) -> bool {
+    matches!(result, Err(ResolveError::Config(_)))
+        || matches!(result, Ok(resolved) if resolved.is_empty_scope())
+}
+
+/// One-shot mode confirms a failed/empty observation before clearing, so a
+/// transient write in progress is not mistaken for a broken configuration.
+fn confirm_once(
+    first: Result<Resolved, ResolveError>,
+    grace: Duration,
+    reload: impl FnOnce() -> Result<Resolved, ResolveError>,
+) -> Result<Resolved, ResolveError> {
+    if needs_confirm(&first) {
+        if !grace.is_zero() {
+            thread::sleep(grace);
+        }
+        reload()
+    } else {
+        first
+    }
+}
+
+fn print_dump(resolved: &Resolved) {
+    println!("# config: {}", resolved.config_path.display());
+    println!(
+        "# packages: {}, pairs: {}",
+        resolved.packages,
+        resolved.pairs.len()
+    );
+    for pair in &resolved.pairs {
+        println!("{} {}", pair.caller, pair.target);
+    }
+}
+
 fn run_once(dump: bool) -> ExitCode {
-    match sync::resolve(&roots()) {
-        Ok(resolved) => {
-            if dump {
-                println!("# config: {}", resolved.config_path.display());
-                println!(
-                    "# packages: {}, pairs: {}",
-                    resolved.packages,
-                    resolved.pairs.len()
-                );
-                for pair in &resolved.pairs {
-                    println!("{} {}", pair.caller, pair.target);
-                }
-                return ExitCode::SUCCESS;
+    if dump {
+        return match sync::resolve(&roots()) {
+            Ok(resolved) => {
+                print_dump(&resolved);
+                ExitCode::SUCCESS
             }
-            match netlink::push_policy(&resolved.pairs) {
-                Ok(()) => {
+            Err(ResolveError::Config(message)) | Err(ResolveError::Other(message)) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let roots = roots();
+    let result = confirm_once(sync::resolve(&roots), CONFIRM, || sync::resolve(&roots));
+    match result {
+        Ok(resolved) => match netlink::push_policy(&resolved.pairs) {
+            Ok(()) => {
+                if resolved.is_empty_scope() {
+                    eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
+                } else {
                     eprintln!(
                         "fgp-sync: {} pair(s) from {} app config(s): applied",
                         resolved.pairs.len(),
                         resolved.apps
                     );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("fgp-sync: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(ResolveError::Config(message)) => {
+            eprintln!("fgp-sync: {message}");
+            // Revoke any stale table instead of leaving old rules active.
+            match netlink::push_policy(&[]) {
+                Ok(()) => {
+                    eprintln!("fgp-sync: stale policy cleared");
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("fgp-sync: {e}");
+                    eprintln!("fgp-sync: clearing stale policy failed: {e}");
                     ExitCode::FAILURE
                 }
             }
-        }
-        Err(ResolveError::Config(message)) => {
-            eprintln!("fgp-sync: {message}");
-            if !dump {
-                // Revoke any stale table instead of leaving old rules active.
-                match netlink::push_policy(&[]) {
-                    Ok(()) => eprintln!("fgp-sync: stale policy cleared"),
-                    Err(e) => eprintln!("fgp-sync: clearing stale policy failed: {e}"),
-                }
-            }
-            ExitCode::FAILURE
         }
         Err(ResolveError::Other(message)) => {
             eprintln!("fgp-sync: {message}");

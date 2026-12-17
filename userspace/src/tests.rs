@@ -4,7 +4,7 @@ use crate::guard::{Action, Guard, Observation};
 use crate::hma::{self, HmaRules};
 use crate::packages::PackageDb;
 use crate::policy::{self, Pair};
-use crate::sync::{self, ResolveError};
+use crate::sync::{self, ResolveError, Resolved};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -371,12 +371,22 @@ com.example.one 10456 0\n";
     assert!(db.find("# comment line").is_none());
 
     let mut cmd = PackageDb::new();
-    cmd.parse_cmd_uids(b"package:com.cmd.a uid:10200\r\npackage:com.cmd.b uid:10300\nignored\n");
+    assert!(cmd.parse_cmd_uids(b"package:com.cmd.a uid:10200\r\npackage:com.cmd.b uid:10300\n"));
     assert_eq!(cmd.find("com.cmd.a").unwrap().appid, 10200);
     assert_eq!(cmd.find("com.cmd.b").unwrap().appid, 10300);
-    cmd.parse_system_flags(b"package:com.cmd.a\r\npackage:com.unknown\n");
+    // Garbage output is rejected without partially mutating the database.
+    assert!(!cmd.parse_cmd_uids(b"package:com.cmd.c uid:10400\nnot a package line\n"));
+    assert!(cmd.find("com.cmd.c").is_none());
+    assert!(!cmd.parse_cmd_uids(b"package:com.cmd.c\n"));
+    assert!(!cmd.parse_cmd_uids(b""));
+    assert!(cmd.parse_system_flags(b"package:com.cmd.a\r\npackage:com.unknown\n"));
     assert!(cmd.find("com.cmd.a").unwrap().system);
     assert!(!cmd.find("com.cmd.b").unwrap().system);
+    // Unrecognized system-package output is not accepted as success.
+    assert!(!cmd.parse_system_flags(b"nonempty unexpected stdout\n"));
+    assert!(!cmd.parse_system_flags(b"package:com.cmd.b\nnot a package line\n"));
+    assert!(!cmd.find("com.cmd.b").unwrap().system);
+    assert!(!cmd.parse_system_flags(b""));
 
     let mut empty = PackageDb::new();
     assert!(!empty.parse_packages_list(b""));
@@ -684,6 +694,107 @@ fn guard_reconcile_reapplies_desired_state() {
     // No desired state yet -> no-op.
     let mut fresh = Guard::default();
     assert!(!fresh.reconcile(|_| panic!("unexpected apply")).unwrap());
+}
+
+#[test]
+fn guard_retries_clear_after_periodic_reconcile_failure() {
+    let mut guard = Guard::default();
+    let writes = Cell::new(0);
+    // Initial invalid config clears the table and latches the episode.
+    assert_eq!(
+        guard
+            .process(
+                || Observation::Empty("empty".into()),
+                |pairs| {
+                    assert!(pairs.is_empty());
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+                Duration::ZERO
+            )
+            .unwrap(),
+        Action::Cleared
+    );
+    assert_eq!(writes.get(), 1);
+    // Periodic reconcile succeeds once, then fails with an uncertain timeout.
+    assert!(guard
+        .reconcile(|pairs| {
+            assert!(pairs.is_empty());
+            writes.set(writes.get() + 1);
+            Ok(())
+        })
+        .unwrap());
+    assert_eq!(writes.get(), 2);
+    assert!(guard
+        .reconcile(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "ack lost")))
+        .is_err());
+    // The failure must release the latch so the next observation clears again.
+    assert_eq!(
+        guard
+            .process(
+                || Observation::Empty("empty".into()),
+                |pairs| {
+                    assert!(pairs.is_empty());
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+                Duration::ZERO
+            )
+            .unwrap(),
+        Action::Cleared
+    );
+    assert_eq!(writes.get(), 3);
+    // After that successful retry the episode is latched again.
+    assert_eq!(
+        guard
+            .process(
+                || Observation::Empty("empty".into()),
+                |_| panic!("unexpected apply"),
+                Duration::ZERO
+            )
+            .unwrap(),
+        Action::Latched
+    );
+}
+
+#[test]
+fn once_confirms_empty_and_invalid_results_before_reloading() {
+    let resolved = |apps: usize| Resolved {
+        config_path: PathBuf::from("/tmp/config.json"),
+        apps,
+        packages: 0,
+        pairs: Vec::new(),
+    };
+    // Invalid config triggers one reload; recovered rules are returned.
+    let calls = Cell::new(0);
+    let recovered = confirm_once(
+        Err(ResolveError::Config("missing".into())),
+        Duration::ZERO,
+        || {
+            calls.set(calls.get() + 1);
+            Ok(resolved(1))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(recovered.apps, 1);
+
+    // Empty scope triggers a reload too.
+    let calls = Cell::new(0);
+    let still_empty = confirm_once(Ok(resolved(0)), Duration::ZERO, || {
+        calls.set(calls.get() + 1);
+        Ok(resolved(0))
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(still_empty.is_empty_scope());
+
+    // Healthy nonempty result does not reload.
+    let confirmed = confirm_once(Ok(resolved(2)), Duration::ZERO, || {
+        panic!("must not reload")
+    })
+    .unwrap();
+    assert_eq!(confirmed.apps, 2);
 }
 
 #[test]
