@@ -1043,7 +1043,9 @@ static uint16_t resolve_genl_family(int fd)
 
 	struct nlmsghdr *rh = (struct nlmsghdr *)reply;
 	int rem = (int)r;
-	while (NLMSG_OK(rh, rem)) {
+	while (rem >= (int)sizeof(struct nlmsghdr) &&
+		       rh->nlmsg_len >= sizeof(struct nlmsghdr) &&
+		       (int)rh->nlmsg_len <= rem) {
 		if (rh->nlmsg_type == GENL_ID_CTRL) {
 			if (rh->nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN) {
 				struct genlmsghdr *rgh = (struct genlmsghdr *)NLMSG_DATA(rh);
@@ -1104,7 +1106,9 @@ static int genl_ack(int fd, uint16_t family, uint8_t cmd,
 			struct nlmsghdr *rh = (struct nlmsghdr *)reply;
 			int rem = (int)r;
 			bool done = false;
-			while (NLMSG_OK(rh, rem)) {
+			while (rem >= (int)sizeof(struct nlmsghdr) &&
+		       rh->nlmsg_len >= sizeof(struct nlmsghdr) &&
+		       (int)rh->nlmsg_len <= rem) {
 				if (rh->nlmsg_seq == nlh->nlmsg_seq &&
 				    rh->nlmsg_type == NLMSG_ERROR) {
 					struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(rh);
@@ -1306,9 +1310,13 @@ static int run_daemon(void)
 				IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_ATTRIB);
 	int wd_sys = add_watch(ifd, HMA_SYSTEM_DIR,
 			       IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_ATTRIB);
+	int wd_pkgs = -1;
 	int wd_dir = -1, wd_cfg = -1, wd_c2 = -1, wd_c1 = -1;
 
 	for (;;) {
+		wd_pkgs = add_watch(ifd, PACKAGES_LIST,
+				    IN_CLOSE_WRITE | IN_MOVED_TO |
+				    IN_DELETE_SELF | IN_MOVE_SELF | IN_ATTRIB);
 		if (find_config_path(cfg_path, sizeof(cfg_path),
 				     cfg_dir, sizeof(cfg_dir))) {
 			snprintf(cache2, sizeof(cache2), "%s/%s", cfg_dir, HMA_CACHE_V2);
@@ -1328,6 +1336,7 @@ static int run_daemon(void)
 		}
 		(void)wd_misc;
 		(void)wd_sys;
+		(void)wd_pkgs;
 
 		struct pollfd pfd = { .fd = ifd, .events = POLLIN };
 		int pr = poll(&pfd, 1, -1);
