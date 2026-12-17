@@ -19,6 +19,7 @@ const LOCK_PATH: &str = "/data/adb/modules/fgetpriority/fgp-sync.lock";
 const PERIODIC: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(150);
+const WAIT_SLICE: Duration = Duration::from_millis(500);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -40,11 +41,10 @@ fn install_signals() {
 #[cfg(test)]
 pub(crate) fn run_loop_for_test(
     roots: &[PathBuf],
+    stop: &AtomicBool,
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
 ) -> io::Result<()> {
-    STOP.store(false, Ordering::SeqCst);
-    install_signals();
-    run_loop(roots, apply)
+    run_loop(roots, apply, stop)
 }
 
 enum LockState {
@@ -116,12 +116,22 @@ struct Info {
 fn observe(roots: &[PathBuf], info: &mut Option<Info>, issue: &mut Option<String>) -> Observation {
     match sync::resolve(roots) {
         Ok(resolved) => {
-            *info = Some(Info {
-                apps: resolved.apps,
-                pairs: resolved.pairs.len(),
-            });
-            *issue = None;
-            Observation::Rules(resolved.pairs)
+            if resolved.is_empty_scope() {
+                *info = None;
+                let message = format!(
+                    "configuration has no scoped apps ({})",
+                    resolved.config_path.display()
+                );
+                *issue = Some(message.clone());
+                Observation::Empty(message)
+            } else {
+                *info = Some(Info {
+                    apps: resolved.apps,
+                    pairs: resolved.pairs.len(),
+                });
+                *issue = None;
+                Observation::Rules(resolved.pairs)
+            }
         }
         Err(ResolveError::Config(message)) => {
             *issue = Some(message.clone());
@@ -139,9 +149,9 @@ fn make_watcher(roots: &[PathBuf]) -> io::Result<Watcher> {
     Watcher::new(roots, &dirs)
 }
 
-fn sleep_interruptible(duration: Duration) {
+fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     let deadline = Instant::now() + duration;
-    while !STOP.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -163,39 +173,54 @@ pub fn run(roots: &[PathBuf]) -> ExitCode {
 fn run_inner(roots: &[PathBuf]) -> io::Result<()> {
     let _lock = match acquire_lock(Path::new(LOCK_PATH)) {
         LockState::Busy => return Ok(()),
-        LockState::Held(file) => Some(file),
+        LockState::Held(file) => file,
         LockState::Unavailable(e) => {
-            eprintln!("fgp-sync: lock unavailable: {e}");
-            None
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot acquire lock {LOCK_PATH}: {e}"),
+            ));
         }
     };
     install_signals();
-    run_loop(roots, netlink::push_policy)
+    run_loop(roots, netlink::push_policy, &STOP)
 }
 
 fn run_loop(
     roots: &[PathBuf],
     apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut guard = Guard::default();
     let mut watcher: Option<Watcher> = None;
+    let mut watch_init_logged = false;
     let mut last_stamp: Option<Stamp> = None;
     let mut pending_sync = true;
     let mut failed = false;
     let mut next_check = Instant::now();
 
-    while !STOP.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         if pending_sync {
             if watcher.is_none() {
                 match make_watcher(roots) {
-                    Ok(w) => watcher = Some(w),
+                    Ok(w) => {
+                        for message in w.errors() {
+                            eprintln!("fgp-sync: watch unavailable: {message}");
+                        }
+                        watcher = Some(w);
+                        watch_init_logged = false;
+                    }
                     Err(e) => {
-                        eprintln!("fgp-sync: inotify init failed: {e}");
-                        sleep_interruptible(RETRY);
-                        continue;
+                        if !watch_init_logged {
+                            eprintln!(
+                                "fgp-sync: inotify init failed, continuing without events: {e}"
+                            );
+                            watch_init_logged = true;
+                        }
                     }
                 }
             }
+            // Even without an inotify fd, run the configuration check so stale
+            // policies can still be cleared and periodic stamp checks work.
             let stamp = current_stamp(roots);
             let mut info: Option<Info> = None;
             let mut issue: Option<String> = None;
@@ -236,42 +261,56 @@ fn run_loop(
                 }
             }
         }
-        if STOP.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Some(w) = watcher.as_ref() else {
-            sleep_interruptible(RETRY);
-            pending_sync = true;
-            continue;
-        };
-        let timeout = next_check.saturating_duration_since(Instant::now());
-        match w.wait(timeout) {
-            Ok(Wake::Changed) => {
-                thread::sleep(DEBOUNCE);
+
+        if Instant::now() >= next_check {
+            if failed || last_stamp.as_ref() != Some(&current_stamp(roots)) {
                 watcher = None;
                 pending_sync = true;
-                failed = false;
+                continue;
             }
-            Ok(Wake::Reattach) => {
-                watcher = None;
-                pending_sync = true;
-            }
-            Ok(Wake::Timeout) => {
-                if Instant::now() >= next_check {
-                    if failed || last_stamp.as_ref() != Some(&current_stamp(roots)) {
-                        watcher = None;
-                        pending_sync = true;
-                    } else {
-                        next_check = Instant::now() + PERIODIC;
-                    }
+            // Local inputs are unchanged; reconcile the kernel table in case an
+            // external process (--clear / --once) modified it.
+            match guard.reconcile(|pairs| apply(pairs)) {
+                Ok(_) => {
+                    failed = false;
+                    next_check = Instant::now() + PERIODIC;
+                }
+                Err(e) => {
+                    eprintln!("fgp-sync: periodic reconcile failed, retrying: {e}");
+                    failed = true;
+                    next_check = Instant::now() + RETRY;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                eprintln!("fgp-sync: watch error: {e}");
-                watcher = None;
-                pending_sync = true;
+        }
+
+        if let Some(w) = watcher.as_ref() {
+            let remaining = next_check.saturating_duration_since(Instant::now());
+            let timeout = remaining.min(WAIT_SLICE);
+            match w.wait(timeout) {
+                Ok(Wake::Changed) => {
+                    sleep_interruptible(stop, DEBOUNCE);
+                    watcher = None;
+                    pending_sync = true;
+                    failed = false;
+                }
+                Ok(Wake::Reattach) => {
+                    watcher = None;
+                    pending_sync = true;
+                }
+                Ok(Wake::Timeout) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    eprintln!("fgp-sync: watch error: {e}");
+                    watcher = None;
+                    pending_sync = true;
+                }
             }
+        } else {
+            let remaining = next_check.saturating_duration_since(Instant::now());
+            sleep_interruptible(stop, remaining.min(WAIT_SLICE));
         }
     }
     Ok(())

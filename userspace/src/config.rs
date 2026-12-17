@@ -52,6 +52,7 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// All existing `hide_my_applist_*` directories under the roots, whether or not
 /// they currently contain a config.json. Watchers use this so a directory whose
 /// config was deleted is still watched for the config being restored.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub fn list_app_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for root in roots {

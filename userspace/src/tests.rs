@@ -4,9 +4,11 @@ use crate::guard::{Action, Guard, Observation};
 use crate::hma::{self, HmaRules};
 use crate::packages::PackageDb;
 use crate::policy::{self, Pair};
+use crate::sync::{self, ResolveError};
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -32,7 +34,27 @@ impl Drop for Fixture {
 }
 
 fn rules_from(root: Value, cache: Option<Value>) -> HmaRules {
-    hma::parse_value_for_test(&root, cache.as_ref()).expect("object root")
+    hma::parse_value(&root, cache.as_ref()).expect("valid config")
+}
+
+fn write_config(root: &std::path::Path, content: &str) -> PathBuf {
+    let dir = root.join("hide_my_applist_test");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn observe_resolved(
+    roots: &[PathBuf],
+    load: impl FnOnce() -> Result<PackageDb, String>,
+) -> Observation {
+    match sync::resolve_with(roots, load) {
+        Ok(resolved) if resolved.is_empty_scope() => Observation::Empty("empty scope".into()),
+        Ok(resolved) => Observation::Rules(resolved.pairs),
+        Err(ResolveError::Config(message)) => Observation::Invalid(message),
+        Err(ResolveError::Other(message)) => Observation::Failure(message),
+    }
 }
 
 fn scope_rule() -> Value {
@@ -143,8 +165,11 @@ fn hma_rule_semantics_match_reference() {
     // Preset hit (root_apps includes com.valhalla.thor).
     assert!(rules.should_hide("com.caller.black", "com.valhalla.thor", false));
     // ignoredPackagesForPresets disables the preset hit.
-    let mut root = scope_rule();
-    root["scope"]["com.caller.black"]["applyPresets"] = json!(["root_apps"]);
+    let root = scope_rule();
+    assert_eq!(
+        root["scope"]["com.caller.black"]["applyPresets"],
+        json!(["root_apps"])
+    );
     let ignored = rules_from(
         json!({
             "ignoredPackagesForPresets": ["com.valhalla.thor"],
@@ -225,25 +250,48 @@ fn hma_rule_semantics_match_reference() {
 }
 
 #[test]
-fn hma_handles_wrong_types_gracefully() {
-    let rules = rules_from(
-        json!({
-            "scope": {
-                "com.caller": {
-                    "useWhitelist": "yes",
-                    "excludeSystemApps": 3,
-                    "extraAppList": [7, "com.target", null],
-                    "applyTemplates": "not-an-array",
-                    "applyPresets": []
-                },
-                "not-an-object": 5
-            },
-            "templates": {"bad": 1}
+fn hma_rejects_malformed_known_fields() {
+    for bad in [
+        json!([]),
+        json!({"scope": []}),
+        json!({"scope": null}),
+        json!({"scope": {"x": 123}}),
+        json!({"scope": {"x": {"useWhitelist": "yes"}}}),
+        json!({"scope": {"x": {"excludeSystemApps": 1}}}),
+        json!({"scope": {"x": {"extraAppList": [7]}}}),
+        json!({"scope": {"x": {"extraAppList": "com.target"}}}),
+        json!({"scope": {"x": {"applyTemplates": "not-an-array"}}}),
+        json!({"scope": {"x": {"extraOppositeAppList": [null]}}}),
+        json!({"templates": {"bad": 1}}),
+        json!({"templates": []}),
+        json!({"templates": {"t": {"appList": "x"}}}),
+        json!({"ignoredPackagesForPresets": "x"}),
+        json!({"ignoredPackagesForPresets": [3]}),
+    ] {
+        assert!(
+            matches!(
+                hma::parse_value(&bad, None),
+                Err(hma::ConfigError::Malformed)
+            ),
+            "{bad}"
+        );
+    }
+    // Unknown fields and missing optional fields stay compatible.
+    let ok = hma::parse_value(
+        &json!({
+            "unknownTop": 1,
+            "scope": {"com.caller": {"futureField": true, "useWhitelist": true}}
         }),
         None,
-    );
-    assert_eq!(rules.app_count(), 1);
-    assert!(rules.should_hide("com.caller", "com.target", false));
+    )
+    .unwrap();
+    assert_eq!(ok.app_count(), 1);
+    assert!(ok.should_hide("com.caller", "com.other", false));
+    // Missing or empty scope is valid but has no scoped apps.
+    for empty in [json!({}), json!({"scope": {}})] {
+        let rules = hma::parse_value(&empty, None).unwrap();
+        assert_eq!(rules.app_count(), 0);
+    }
 }
 
 fn sample_db() -> PackageDb {
@@ -265,7 +313,7 @@ fn sample_db() -> PackageDb {
 fn policy_build_sorts_dedupes_and_filters_uid_range() {
     let rules = rules_from(scope_rule(), None);
     let db = sample_db();
-    let pairs = policy::build(&rules, &db);
+    let pairs = policy::build(&rules, &db).unwrap();
     assert!(pairs.windows(2).all(|w| w[0] < w[1]));
     // Blacklist caller hides its listed/template/preset targets; whitelist caller
     // hides every other in-range package except its template-listed target.
@@ -293,7 +341,7 @@ fn policy_build_sorts_dedupes_and_filters_uid_range() {
     root["scope"]["com.caller.black2"] = json!({"extraAppList": ["com.target.extra"]});
     let mut db3 = db2;
     db3.add("com.caller.black2", 10100);
-    let shared = policy::build(&rules_from(root, None), &db3);
+    let shared = policy::build(&rules_from(root, None), &db3).unwrap();
     assert_eq!(
         shared,
         vec![Pair {
@@ -338,7 +386,7 @@ com.example.one 10456 0\n";
 #[test]
 fn guard_pushes_once_and_skips_identical_state() {
     let mut guard = Guard::default();
-    let pushes = std::cell::RefCell::new(Vec::new());
+    let pushes = RefCell::new(Vec::new());
     let apply = |pairs: &[Pair]| {
         pushes.borrow_mut().push(pairs.to_vec());
         Ok(())
@@ -367,10 +415,9 @@ fn guard_pushes_once_and_skips_identical_state() {
             .unwrap(),
         Action::Unchanged
     );
-    // Unchanged does not call apply.
     assert_eq!(pushes.borrow().len(), 1);
     assert_eq!(pushes.borrow()[0], one);
-    // Changing back to empty rules pushes an empty policy.
+    // Changing to empty rules pushes an empty policy.
     assert_eq!(
         guard
             .process(
@@ -385,7 +432,7 @@ fn guard_pushes_once_and_skips_identical_state() {
 }
 
 #[test]
-fn guard_confirms_invalid_input_before_clearing() {
+fn guard_confirms_invalid_and_empty_config_before_clearing() {
     let rules = vec![Pair {
         caller: 10100,
         target: 10200,
@@ -417,9 +464,13 @@ fn guard_confirms_invalid_input_before_clearing() {
     // Invalid state that persists past the grace window clears the table.
     let mut guard = Guard::default();
     let clears = Cell::new(0);
+    let reads = Cell::new(0);
     let action = guard
         .process(
-            || Observation::Invalid("missing".into()),
+            || {
+                reads.set(reads.get() + 1);
+                Observation::Invalid("missing".into())
+            },
             |pairs| {
                 clears.set(clears.get() + 1);
                 assert!(pairs.is_empty());
@@ -430,6 +481,29 @@ fn guard_confirms_invalid_input_before_clearing() {
         .unwrap();
     assert_eq!(action, Action::Cleared);
     assert_eq!(clears.get(), 1);
+    assert_eq!(reads.get(), 2);
+
+    // Empty scope uses the same confirmation path.
+    let mut guard = Guard::default();
+    let clears = Cell::new(0);
+    let reads = Cell::new(0);
+    let action = guard
+        .process(
+            || {
+                reads.set(reads.get() + 1);
+                Observation::Empty("empty scope".into())
+            },
+            |pairs| {
+                clears.set(clears.get() + 1);
+                assert!(pairs.is_empty());
+                Ok(())
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(action, Action::Cleared);
+    assert_eq!(clears.get(), 1);
+    assert_eq!(reads.get(), 2);
 }
 
 #[test]
@@ -440,7 +514,7 @@ fn guard_clears_once_per_invalid_episode_and_retries_failures() {
     let apply = |pairs: &[Pair]| {
         applies.set(applies.get() + 1);
         if fail.get() {
-            return Err(std::io::Error::other("simulated failure"));
+            return Err(io::Error::other("simulated failure"));
         }
         assert!(pairs.is_empty());
         Ok(())
@@ -470,7 +544,7 @@ fn guard_clears_once_per_invalid_episode_and_retries_failures() {
     assert_eq!(
         guard
             .process(
-                || Observation::Invalid("empty".into()),
+                || Observation::Empty("empty".into()),
                 |p| apply(p),
                 Duration::ZERO
             )
@@ -496,7 +570,8 @@ fn guard_clears_once_per_invalid_episode_and_retries_failures() {
             .unwrap(),
         Action::Applied
     );
-    // A new invalid episode clears again.
+    // Nonempty config that resolves to no pairs is a valid empty policy and
+    // applies immediately without the invalid-config latch.
     assert_eq!(
         guard
             .process(
@@ -507,6 +582,7 @@ fn guard_clears_once_per_invalid_episode_and_retries_failures() {
             .unwrap(),
         Action::Applied
     );
+    // A new invalid episode clears again.
     assert_eq!(
         guard
             .process(
@@ -530,11 +606,249 @@ fn guard_clears_once_per_invalid_episode_and_retries_failures() {
         .is_err());
 }
 
+#[test]
+fn guard_forgets_cached_state_after_uncertain_apply() {
+    let mut guard = Guard::default();
+    let external = Cell::new(0usize);
+    // Initially the kernel table is empty.
+    assert_eq!(
+        guard
+            .process(
+                || Observation::Rules(Vec::new()),
+                |pairs| {
+                    external.set(pairs.len());
+                    Ok(())
+                },
+                Duration::ZERO
+            )
+            .unwrap(),
+        Action::Applied
+    );
+    // The next submission may have committed before the timeout was reported.
+    let one = vec![Pair {
+        caller: 10100,
+        target: 10200,
+    }];
+    assert!(guard
+        .process(
+            || Observation::Rules(one.clone()),
+            |pairs| {
+                external.set(pairs.len());
+                Err(io::Error::new(io::ErrorKind::TimedOut, "ack lost"))
+            },
+            Duration::ZERO
+        )
+        .is_err());
+    assert_eq!(external.get(), 1);
+    // Revoking must not be skipped because of the stale empty cache.
+    assert_eq!(
+        guard
+            .process(
+                || Observation::Rules(Vec::new()),
+                |pairs| {
+                    external.set(pairs.len());
+                    Ok(())
+                },
+                Duration::ZERO
+            )
+            .unwrap(),
+        Action::Applied
+    );
+    assert_eq!(external.get(), 0);
+}
+
+#[test]
+fn guard_reconcile_reapplies_desired_state() {
+    let mut guard = Guard::default();
+    let one = vec![Pair {
+        caller: 10100,
+        target: 10200,
+    }];
+    let external = RefCell::new(Vec::new());
+    let apply = |pairs: &[Pair]| {
+        *external.borrow_mut() = pairs.to_vec();
+        Ok(())
+    };
+    guard
+        .process(
+            || Observation::Rules(one.clone()),
+            |p| apply(p),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(*external.borrow(), one);
+    // Simulate an external --clear changing the kernel table behind the daemon.
+    external.borrow_mut().clear();
+    assert!(guard.reconcile(|p| apply(p)).unwrap());
+    assert_eq!(*external.borrow(), one);
+    // No desired state yet -> no-op.
+    let mut fresh = Guard::default();
+    assert!(!fresh.reconcile(|_| panic!("unexpected apply")).unwrap());
+}
+
+#[test]
+fn empty_scope_resolves_without_package_database_and_is_confirmed() {
+    let fixture = Fixture::new("empty-scope");
+    let root = fixture.0.join("misc");
+    write_config(&root, r#"{"scope":{}}"#);
+    let roots = vec![root];
+
+    // Must not consult the package database.
+    let resolved = sync::resolve_with(&roots, || panic!("packages must not be loaded")).unwrap();
+    assert!(resolved.is_empty_scope());
+    assert!(resolved.pairs.is_empty());
+    // Even if the database is unavailable, an empty config is clearable.
+    let resolved = sync::resolve_with(&roots, || Err("db down".into())).unwrap();
+    assert!(resolved.is_empty_scope());
+
+    // Through Guard: 300ms confirm, one empty-table request, no premature apply.
+    let mut guard = Guard::default();
+    let reads = Cell::new(0);
+    let applies = Cell::new(0);
+    let action = guard
+        .process(
+            || {
+                reads.set(reads.get() + 1);
+                observe_resolved(&roots, || panic!("packages must not be loaded"))
+            },
+            |pairs| {
+                assert!(pairs.is_empty());
+                applies.set(applies.get() + 1);
+                Ok(())
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(reads.get(), 2);
+    assert_eq!(applies.get(), 1);
+    assert_eq!(action, Action::Cleared);
+}
+
+#[test]
+fn raw_config_inputs_map_to_distinct_states() {
+    let fixture = Fixture::new("raw-config");
+    let root = fixture.0.join("misc");
+    let roots = vec![root.clone()];
+
+    // Malformed JSON/schema variants become Invalid after confirmation.
+    for bad in [
+        r#"{"scope":[]}"#,
+        r#"{"scope":null}"#,
+        r#"{"scope":{"x":{"useWhitelist":"yes"}}}"#,
+        r#"{"scope":{"x":123}}"#,
+        r#"{"scope":"#,
+    ] {
+        write_config(&root, bad);
+        let mut guard = Guard::default();
+        let reads = Cell::new(0);
+        let clears = Cell::new(0);
+        let action = guard
+            .process(
+                || {
+                    reads.set(reads.get() + 1);
+                    observe_resolved(&roots, || panic!("packages must not be loaded"))
+                },
+                |pairs| {
+                    assert!(pairs.is_empty());
+                    clears.set(clears.get() + 1);
+                    Ok(())
+                },
+                Duration::from_millis(1),
+            )
+            .unwrap();
+        assert_eq!(action, Action::Cleared, "{bad}");
+        assert_eq!(reads.get(), 2, "{bad}");
+        assert_eq!(clears.get(), 1, "{bad}");
+    }
+
+    // Valid nonempty scope + package DB failure keeps the old table.
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.black":{"extraAppList":["com.target.extra"]}}}"#,
+    );
+    let mut guard = Guard::default();
+    let applies = Cell::new(0);
+    assert!(guard
+        .process(
+            || observe_resolved(&roots, || Err("db down".into())),
+            |_| {
+                applies.set(applies.get() + 1);
+                Ok(())
+            },
+            Duration::from_millis(1)
+        )
+        .is_err());
+    assert_eq!(applies.get(), 0);
+
+    // Valid nonempty scope that computes to zero pairs applies immediately.
+    write_config(&root, r#"{"scope":{"com.caller.black":{}}}"#);
+    let mut guard = Guard::default();
+    let reads = Cell::new(0);
+    let applies = Cell::new(0);
+    let action = guard
+        .process(
+            || {
+                reads.set(reads.get() + 1);
+                observe_resolved(&roots, || Ok(sample_db()))
+            },
+            |pairs| {
+                assert!(pairs.is_empty());
+                applies.set(applies.get() + 1);
+                Ok(())
+            },
+            Duration::from_millis(1),
+        )
+        .unwrap();
+    assert_eq!(action, Action::Applied);
+    assert_eq!(reads.get(), 1);
+    assert_eq!(applies.get(), 1);
+}
+
+#[test]
+fn cli_rejects_conflicting_or_unknown_modes() {
+    let args =
+        |items: &[&str]| -> Vec<String> { items.iter().map(|value| value.to_string()).collect() };
+    assert_eq!(parse_command(&args(&[])).unwrap(), Some(Command::Once));
+    assert_eq!(
+        parse_command(&args(&["--once"])).unwrap(),
+        Some(Command::Once)
+    );
+    assert_eq!(
+        parse_command(&args(&["--dump"])).unwrap(),
+        Some(Command::Dump)
+    );
+    assert_eq!(
+        parse_command(&args(&["--daemon"])).unwrap(),
+        Some(Command::Daemon)
+    );
+    assert_eq!(
+        parse_command(&args(&["--clear"])).unwrap(),
+        Some(Command::Clear)
+    );
+    assert!(parse_command(&args(&["--once", "--dump"])).is_err());
+    assert!(parse_command(&args(&["--dump", "--daemon"])).is_err());
+    assert!(parse_command(&args(&["--clear", "--dump"])).is_err());
+    assert!(parse_command(&args(&["--daemon", "--once"])).is_err());
+    assert!(parse_command(&args(&["--bogus"])).is_err());
+    assert_eq!(parse_command(&args(&["--help"])).unwrap(), None);
+}
+
+#[test]
+fn static_presets_are_well_formed_package_names() {
+    for (name, packages) in crate::presets::STATIC_PRESETS {
+        for pkg in *packages {
+            assert!(!pkg.is_empty(), "{name}");
+            assert!(!pkg.chars().any(char::is_whitespace), "{name}: {pkg:?}");
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod device {
     use super::*;
     use crate::watch::{Wake, Watcher};
-    use std::io::Read;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::time::Instant;
 
     const DEADLINE: Duration = Duration::from_secs(2);
@@ -549,6 +863,7 @@ mod device {
         let other_in_root = root.join("other_dir");
         let other_in_dir = config_dir.join("unrelated.json");
         let watcher = Watcher::new(&[root.clone()], &[config_dir.clone()]).unwrap();
+        assert!(watcher.errors().is_empty());
 
         // Unrelated changes must time out instead of blocking or waking.
         fs::create_dir(&other_in_root).unwrap();
@@ -573,6 +888,14 @@ mod device {
 
         fs::remove_file(&config).unwrap();
         assert_eq!(watcher.wait(DEADLINE).unwrap(), Wake::Changed);
+    }
+
+    #[test]
+    fn missing_watch_paths_are_reported() {
+        let dir = Fixture::new("watch-errors");
+        let missing = dir.0.join("does-not-exist");
+        let watcher = Watcher::new(&[missing], &[]).unwrap();
+        assert!(!watcher.errors().is_empty());
     }
 
     #[test]
@@ -649,8 +972,8 @@ mod device {
         };
         let cycle = || {
             let value = config::load_json(&config).unwrap();
-            let rules = hma::parse_value_for_test(&value, None).unwrap();
-            let pairs = policy::build(&rules, &db);
+            let rules = hma::parse_value(&value, None).unwrap();
+            let pairs = policy::build(&rules, &db).unwrap();
             assert_eq!(pairs.len(), 3);
         };
         for _ in 0..200 {
@@ -670,6 +993,7 @@ mod device {
         );
     }
 
+    #[cfg(target_os = "android")]
     #[test]
     fn daemon_loop_applies_clears_on_invalid_and_recovers() {
         use crate::daemon;
@@ -707,12 +1031,14 @@ mod device {
 
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let roots = vec![root.clone()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
         let handle = std::thread::spawn(move || {
-            let _ = daemon::run_loop_for_test(&roots, move |pairs| {
+            daemon::run_loop_for_test(&roots, &stop_thread, move |pairs| {
                 tx.send(pairs.to_vec())
                     .map_err(|_| std::io::Error::other("channel closed"))?;
                 Ok(())
-            });
+            })
         });
 
         let first = rx
@@ -734,6 +1060,18 @@ mod device {
             .expect("restored apply");
         assert_eq!(restored, first);
 
+        // An explicitly empty scope also clears after confirmation.
+        fs::write(&config_path, r#"{"scope":{}}"#).unwrap();
+        let emptied = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty scope clear");
+        assert!(emptied.is_empty());
+        fs::write(&config_path, &doc).unwrap();
+        let after_empty = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("apply after empty scope");
+        assert_eq!(after_empty, first);
+
         // Removing the whole config directory also clears and requires a
         // fresh watch when it returns.
         fs::remove_dir_all(&config_dir).unwrap();
@@ -748,10 +1086,11 @@ mod device {
             .expect("second restored apply");
         assert_eq!(restored_again, first);
 
-        // SIGTERM must interrupt the watcher wait and end the loop.
-        let rc = unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        assert_eq!(rc, 0);
-        handle.join().unwrap();
+        // The loop stops via its own flag without process-wide signals.
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        handle.join().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -768,6 +1107,5 @@ mod device {
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(100));
         assert!(elapsed < Duration::from_secs(1));
-        let _ = fs::File::open(&dir.0).unwrap().read(&mut [0u8; 0]);
     }
 }

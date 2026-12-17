@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::config::PACKAGES_LIST;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const CMD_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
@@ -111,39 +118,81 @@ impl PackageDb {
         self.parse_packages_list(&bytes)
     }
 
-    pub fn load_packages_cmd(&mut self) {
-        if let Some(out) = run_capture(&["package", "list", "packages", "-U"]) {
-            self.parse_cmd_uids(&out);
+    pub fn load_packages_cmd(&mut self) -> bool {
+        match run_capture(&["package", "list", "packages", "-U"]) {
+            Some(out) => {
+                self.parse_cmd_uids(&out);
+                true
+            }
+            None => false,
         }
     }
 
-    pub fn load_system_flags(&mut self) {
-        if let Some(out) = run_capture(&["package", "list", "packages", "-s"]) {
-            self.parse_system_flags(&out);
+    pub fn load_system_flags(&mut self) -> bool {
+        match run_capture(&["package", "list", "packages", "-s"]) {
+            Some(out) if !out.is_empty() => {
+                self.parse_system_flags(&out);
+                true
+            }
+            _ => false,
         }
     }
 }
 
 fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("/system/bin/cmd")
+    let mut child = Command::new("/system/bin/cmd")
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    Some(output.stdout)
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let result = stdout.read_to_end(&mut buf).map(|_| buf).ok();
+        let _ = tx.send(result);
+    });
+    let deadline = Instant::now() + CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(CMD_POLL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let output = rx.recv_timeout(Duration::from_millis(500)).ok()??;
+    if !status.success() {
+        return None;
+    }
+    Some(output)
 }
 
 /// Load packages from packages.list, falling back to `cmd package list -U`,
-/// then mark system packages. Returns None when no package data is available.
-pub fn load() -> Option<PackageDb> {
+/// then mark system packages. Any failed query is an error so callers do not
+/// apply a policy computed from incomplete package metadata.
+pub fn load() -> Result<PackageDb, String> {
     let mut db = PackageDb::new();
     if !db.load_packages_file(Path::new(PACKAGES_LIST)) {
-        db.load_packages_cmd();
+        let _ = db.load_packages_cmd();
     }
     if db.is_empty() {
-        return None;
+        return Err("cannot load package list".to_string());
     }
-    db.load_system_flags();
-    Some(db)
+    if !db.load_system_flags() {
+        return Err("cannot load system package flags".to_string());
+    }
+    Ok(db)
 }

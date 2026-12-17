@@ -62,6 +62,7 @@ enum Scan {
 pub struct Watcher {
     fd: RawFd,
     rules: HashMap<i32, Rule>,
+    errors: Vec<String>,
 }
 
 impl Watcher {
@@ -73,6 +74,7 @@ impl Watcher {
         let mut watcher = Self {
             fd,
             rules: HashMap::new(),
+            errors: Vec::new(),
         };
         for root in roots {
             watcher.add_dir(root, Rule::Root);
@@ -83,13 +85,22 @@ impl Watcher {
         Ok(watcher)
     }
 
+    pub fn errors(&self) -> &[String] {
+        &self.errors
+    }
+
     fn add_dir(&mut self, path: &Path, rule: Rule) {
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            self.errors
+                .push(format!("{}: invalid path", path.display()));
             return;
         };
         let wd = unsafe { libc::inotify_add_watch(self.fd, cpath.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
             self.rules.insert(wd, rule);
+        } else {
+            let err = io::Error::last_os_error();
+            self.errors.push(format!("{}: {err}", path.display()));
         }
     }
 

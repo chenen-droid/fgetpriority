@@ -23,6 +23,36 @@ const USAGE: &str = "usage: fgp-sync [--once] [--dump] [--daemon] | --clear\n\
   --dump    print resolved caller/target appId pairs\n\
   --daemon  keep watching HMA-OSS config and re-sync";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Once,
+    Dump,
+    Daemon,
+    Clear,
+}
+
+fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
+    let mut mode = None;
+    for arg in args {
+        let picked = match arg.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--once" => Command::Once,
+            "--dump" => Command::Dump,
+            "--daemon" => Command::Daemon,
+            "--clear" => Command::Clear,
+            other => return Err(format!("unknown argument: {other}")),
+        };
+        if let Some(previous) = mode {
+            if previous != picked {
+                return Err("conflicting mode arguments".to_string());
+            }
+        } else {
+            mode = Some(picked);
+        }
+    }
+    Ok(Some(mode.unwrap_or(Command::Once)))
+}
+
 fn roots() -> Vec<PathBuf> {
     vec![PathBuf::from("/data/misc"), PathBuf::from("/data/system")]
 }
@@ -87,39 +117,34 @@ fn clear() -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() == 1 && args[0] == "--clear" {
-        return clear();
-    }
-    let mut dump = false;
-    let mut daemon = false;
-    for arg in &args {
-        match arg.as_str() {
-            "--once" => {}
-            "--dump" => dump = true,
-            "--daemon" => daemon = true,
-            "--help" | "-h" => {
-                eprintln!("{USAGE}");
-                return ExitCode::SUCCESS;
+    let command = match parse_command(&args) {
+        Ok(Some(command)) => command,
+        Ok(None) => {
+            eprintln!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("fgp-sync: {message}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match command {
+        Command::Clear => clear(),
+        Command::Once => run_once(false),
+        Command::Dump => run_once(true),
+        Command::Daemon => {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                daemon::run(&roots())
             }
-            _ => {
-                eprintln!("fgp-sync: unknown argument: {arg}");
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                eprintln!("fgp-sync: --daemon requires Linux or Android");
+                ExitCode::FAILURE
             }
         }
     }
-    if daemon {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            return daemon::run(&roots());
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            eprintln!("fgp-sync: --daemon requires Linux or Android");
-            return ExitCode::FAILURE;
-        }
-    }
-    run_once(dump)
 }
 
 #[cfg(test)]

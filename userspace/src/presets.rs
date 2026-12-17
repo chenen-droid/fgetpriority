@@ -105,7 +105,6 @@ const HMA_PRESET_ROOT_APPS: &[&str] = &[
     "su.sniff.cepter",
     "me.jsonet.jshook",
     "com.simo.fhook",
-    "Core Edition",
     "com.omarea.vtools",
     "james.dsp",
     "flar2.exkernelmanager",

@@ -33,6 +33,14 @@ const GMS_CALLERS: &[&str] = &[
     "com.android.vending",
 ];
 
+const BOOL_FIELDS: &[&str] = &["useWhitelist", "excludeSystemApps"];
+const LIST_FIELDS: &[&str] = &[
+    "applyTemplates",
+    "applyPresets",
+    "extraAppList",
+    "extraOppositeAppList",
+];
+
 #[derive(Debug)]
 pub enum ConfigError {
     Missing,
@@ -68,32 +76,41 @@ pub struct HmaRules {
     gms_connected: HashSet<String>,
 }
 
-fn string_vec(value: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(items) = value.and_then(Value::as_array) else {
-        return out;
+/// Parse an optional JSON array of strings. Missing is empty; any other shape
+/// (including non-string elements) is a malformed configuration.
+fn string_vec(value: Option<&Value>) -> Result<Vec<String>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
     };
-    for s in items.iter().filter_map(Value::as_str) {
+    let items = value.as_array().ok_or(ConfigError::Malformed)?;
+    let mut out = Vec::new();
+    for item in items {
+        let s = item.as_str().ok_or(ConfigError::Malformed)?;
         if !out.iter().any(|existing| existing == s) {
             out.push(s.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
-fn string_set(value: Option<&Value>) -> HashSet<String> {
+fn string_set(value: Option<&Value>) -> Result<HashSet<String>, ConfigError> {
     let mut out = HashSet::new();
-    let Some(items) = value.and_then(Value::as_array) else {
-        return out;
+    let Some(value) = value else {
+        return Ok(out);
     };
-    for s in items.iter().filter_map(Value::as_str) {
+    let items = value.as_array().ok_or(ConfigError::Malformed)?;
+    for item in items {
+        let s = item.as_str().ok_or(ConfigError::Malformed)?;
         out.insert(s.to_string());
     }
-    out
+    Ok(out)
 }
 
-fn bool_or(value: Option<&Value>, default: bool) -> bool {
-    value.and_then(Value::as_bool).unwrap_or(default)
+fn bool_or(value: Option<&Value>, default: bool) -> Result<bool, ConfigError> {
+    match value {
+        None => Ok(default),
+        Some(value) => value.as_bool().ok_or(ConfigError::Malformed),
+    }
 }
 
 pub fn is_reserved(package: &str) -> bool {
@@ -131,8 +148,10 @@ impl HmaRules {
         if let Some(cache) = cache_root.get("cache").and_then(Value::as_object) {
             for (name, arr) in cache {
                 let entry = self.presets.entry(name.clone()).or_default();
-                for s in string_vec(Some(arr)) {
-                    entry.insert(s);
+                if let Some(items) = arr.as_array() {
+                    for s in items.iter().filter_map(Value::as_str) {
+                        entry.insert(s.to_string());
+                    }
                 }
             }
         }
@@ -146,36 +165,54 @@ impl HmaRules {
         }
     }
 
-    fn parse_root(&mut self, root: &Map<String, Value>) {
-        for s in string_vec(root.get("ignoredPackagesForPresets")) {
+    fn parse_root(&mut self, root: &Map<String, Value>) -> Result<(), ConfigError> {
+        let ignored = string_vec(root.get("ignoredPackagesForPresets"))?;
+        for s in ignored {
             self.ignored_presets.insert(s);
         }
-        if let Some(templates) = root.get("templates").and_then(Value::as_object) {
+        if let Some(templates) = root.get("templates") {
+            let templates = templates.as_object().ok_or(ConfigError::Malformed)?;
             for (name, tpl) in templates {
-                if !tpl.is_object() {
-                    continue;
-                }
-                let list = string_set(tpl.get("appList"));
+                let tpl = tpl.as_object().ok_or(ConfigError::Malformed)?;
+                let list = string_set(tpl.get("appList"))?;
                 self.templates.insert(name.clone(), list);
             }
         }
-        if let Some(scope) = root.get("scope").and_then(Value::as_object) {
+        if let Some(scope) = root.get("scope") {
+            let scope = scope.as_object().ok_or(ConfigError::Malformed)?;
             for (name, entry) in scope {
-                let Some(entry) = entry.as_object() else {
-                    continue;
-                };
+                let entry = entry.as_object().ok_or(ConfigError::Malformed)?;
+                // Validate every known field before accepting the entry.
+                for field in BOOL_FIELDS {
+                    if let Some(value) = entry.get(*field) {
+                        if !value.is_boolean() {
+                            return Err(ConfigError::Malformed);
+                        }
+                    }
+                }
+                for field in LIST_FIELDS {
+                    if let Some(value) = entry.get(*field) {
+                        if !value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_string))
+                        {
+                            return Err(ConfigError::Malformed);
+                        }
+                    }
+                }
                 let app = AppCfg {
                     name: name.clone(),
-                    use_whitelist: bool_or(entry.get("useWhitelist"), false),
-                    exclude_system_apps: bool_or(entry.get("excludeSystemApps"), true),
-                    extra_app: string_set(entry.get("extraAppList")),
-                    extra_opposite: string_set(entry.get("extraOppositeAppList")),
-                    templates: string_vec(entry.get("applyTemplates")),
-                    presets: string_vec(entry.get("applyPresets")),
+                    use_whitelist: bool_or(entry.get("useWhitelist"), false)?,
+                    exclude_system_apps: bool_or(entry.get("excludeSystemApps"), true)?,
+                    extra_app: string_set(entry.get("extraAppList"))?,
+                    extra_opposite: string_set(entry.get("extraOppositeAppList"))?,
+                    templates: string_vec(entry.get("applyTemplates"))?,
+                    presets: string_vec(entry.get("applyPresets"))?,
                 };
                 self.apps.insert(name.clone(), app);
             }
         }
+        Ok(())
     }
 
     fn is_gms_ignored(&self, caller: &str, target: &str) -> bool {
@@ -261,17 +298,17 @@ pub fn load(config_path: &Path, config_dir: &Path) -> Result<HmaRules, ConfigErr
     if let Some(cache) = cache {
         rules.merge_preset_cache(&cache);
     }
-    rules.parse_root(root_obj);
+    rules.parse_root(root_obj)?;
     Ok(rules)
 }
 
 #[cfg(test)]
-pub fn parse_value_for_test(root: &Value, cache: Option<&Value>) -> Option<HmaRules> {
-    let obj = root.as_object()?;
+pub fn parse_value(root: &Value, cache: Option<&Value>) -> Result<HmaRules, ConfigError> {
+    let obj = root.as_object().ok_or(ConfigError::Malformed)?;
     let mut rules = HmaRules::new();
     if let Some(cache) = cache {
         rules.merge_preset_cache(cache);
     }
-    rules.parse_root(obj);
-    Some(rules)
+    rules.parse_root(obj)?;
+    Ok(rules)
 }

@@ -11,6 +11,7 @@ pub const MAX_BYTES: usize = MAX_PAIRS * 8;
 const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
 const FGP_ATTR_BLOB: u16 = 1;
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 const FGP_CMD_RESET: u8 = 1;
 const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
