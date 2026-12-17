@@ -296,7 +296,7 @@ fn observe(
 
 fn make_watcher(roots: &[PathBuf]) -> io::Result<Watcher> {
     let dirs = config::list_app_dirs(roots);
-    Watcher::new(roots, &dirs)
+    Watcher::new(&dirs)
 }
 
 /// Sleep until `duration` elapses or a signal arrives (poll with no fds is

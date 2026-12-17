@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Non-blocking inotify watcher with poll deadlines and path filtering.
 #![cfg(any(target_os = "linux", target_os = "android"))]
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
@@ -9,8 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const ROOT_PREFIX: &[u8] = b"hide_my_applist_";
-const ROOT_NAMES: &[&str] = &["packages.list"];
 const CONFIG_NAMES: &[&str] = &["config.json", "preset_cache_v2.json", "preset_cache.json"];
 
 const WATCH_MASK: u32 = (libc::IN_CLOSE_WRITE
@@ -29,23 +27,6 @@ const REATTACH_MASK: u32 = (libc::IN_IGNORED
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF) as u32;
 
-#[derive(Clone, Copy)]
-enum Rule {
-    Root,
-    ConfigDir,
-}
-
-impl Rule {
-    fn matches(self, name: &[u8]) -> bool {
-        match self {
-            Rule::Root => {
-                name.starts_with(ROOT_PREFIX) || ROOT_NAMES.iter().any(|n| n.as_bytes() == name)
-            }
-            Rule::ConfigDir => CONFIG_NAMES.iter().any(|n| n.as_bytes() == name),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wake {
     Changed,
@@ -59,28 +40,29 @@ enum Scan {
     Reattach,
 }
 
+/// Watches only HMA-OSS config directories. Root directories such as
+/// /data/misc and /data/system see constant unrelated churn, so watching them
+/// would wake the daemon on every unrelated file event. New config directories
+/// and packages.list changes are picked up by the daemon's periodic stamp check.
 pub struct Watcher {
     fd: RawFd,
-    rules: HashMap<i32, Rule>,
+    watched: HashSet<i32>,
     errors: Vec<String>,
 }
 
 impl Watcher {
-    pub fn new(roots: &[PathBuf], config_dirs: &[PathBuf]) -> io::Result<Self> {
+    pub fn new(config_dirs: &[PathBuf]) -> io::Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let mut watcher = Self {
             fd,
-            rules: HashMap::new(),
+            watched: HashSet::new(),
             errors: Vec::new(),
         };
-        for root in roots {
-            watcher.add_dir(root, Rule::Root);
-        }
         for dir in config_dirs {
-            watcher.add_dir(dir, Rule::ConfigDir);
+            watcher.add_dir(dir);
         }
         Ok(watcher)
     }
@@ -89,7 +71,7 @@ impl Watcher {
         &self.errors
     }
 
-    fn add_dir(&mut self, path: &Path, rule: Rule) {
+    fn add_dir(&mut self, path: &Path) {
         let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
             self.errors
                 .push(format!("{}: invalid path", path.display()));
@@ -97,7 +79,7 @@ impl Watcher {
         };
         let wd = unsafe { libc::inotify_add_watch(self.fd, cpath.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
-            self.rules.insert(wd, rule);
+            self.watched.insert(wd);
         } else {
             let err = io::Error::last_os_error();
             self.errors.push(format!("{}: {err}", path.display()));
@@ -129,10 +111,8 @@ impl Watcher {
             if mask & REATTACH_MASK != 0 {
                 return Scan::Reattach;
             }
-            if let Some(rule) = self.rules.get(&wd) {
-                if rule.matches(name) {
-                    return Scan::Activity;
-                }
+            if self.watched.contains(&wd) && CONFIG_NAMES.iter().any(|n| n.as_bytes() == name) {
+                return Scan::Activity;
             }
         }
         Scan::None

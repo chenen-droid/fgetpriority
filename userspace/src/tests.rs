@@ -1065,6 +1065,35 @@ mod device {
 
     const DEADLINE: Duration = Duration::from_secs(2);
 
+    fn pick_app_pair() -> (String, String) {
+        let db = crate::packages::load().expect("package database");
+        // Pick any two distinct in-range app packages on this device.
+        for caller in db.entries() {
+            if !(10000..=19999).contains(&caller.appid)
+                || caller.name == hma::MANAGER_PACKAGE
+                || hma::is_reserved(&caller.name)
+            {
+                continue;
+            }
+            for target in db.entries() {
+                if (10000..=19999).contains(&target.appid)
+                    && target.name != caller.name
+                    && !hma::is_reserved(&target.name)
+                {
+                    return (caller.name.clone(), target.name.clone());
+                }
+            }
+        }
+        panic!("at least two app packages");
+    }
+
+    fn scope_doc(caller: &str, target: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "scope": {caller: {"extraAppList": [target]}}
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn inotify_filters_unrelated_events_and_handles_replacement() {
         let dir = Fixture::new("watch");
@@ -1073,12 +1102,15 @@ mod device {
         fs::create_dir_all(&config_dir).unwrap();
         let config = config_dir.join("config.json");
         let other_in_root = root.join("other_dir");
+        let new_config_dir = root.join("hide_my_applist_new");
         let other_in_dir = config_dir.join("unrelated.json");
-        let watcher = Watcher::new(&[root.clone()], &[config_dir.clone()]).unwrap();
+        let watcher = Watcher::new(&[config_dir.clone()]).unwrap();
         assert!(watcher.errors().is_empty());
 
-        // Unrelated changes must time out instead of blocking or waking.
+        // Root-directory churn is not watched at all; only config dirs are.
+        // Unrelated changes inside a config dir must also be filtered.
         fs::create_dir(&other_in_root).unwrap();
+        fs::create_dir(&new_config_dir).unwrap();
         fs::write(&other_in_dir, b"x").unwrap();
         assert_eq!(
             watcher.wait(Duration::from_millis(80)).unwrap(),
@@ -1106,7 +1138,7 @@ mod device {
     fn missing_watch_paths_are_reported() {
         let dir = Fixture::new("watch-errors");
         let missing = dir.0.join("does-not-exist");
-        let watcher = Watcher::new(&[missing], &[]).unwrap();
+        let watcher = Watcher::new(&[missing]).unwrap();
         assert!(!watcher.errors().is_empty());
     }
 
@@ -1115,7 +1147,7 @@ mod device {
         let dir = Fixture::new("reattach");
         let watched = dir.0.join("hide_my_applist_dir");
         fs::create_dir(&watched).unwrap();
-        let watcher = Watcher::new(&[], &[watched.clone()]).unwrap();
+        let watcher = Watcher::new(&[watched.clone()]).unwrap();
         fs::remove_dir(&watched).unwrap();
         let wake = watcher.wait(DEADLINE).unwrap();
         assert!(matches!(wake, Wake::Reattach | Wake::Changed));
@@ -1130,12 +1162,12 @@ mod device {
         fs::write(config_dir.join("config.json"), b"{}").unwrap();
         let fd_count = || fs::read_dir("/proc/self/fd").unwrap().count();
         for _ in 0..20 {
-            let watcher = Watcher::new(&[root.clone()], &[config_dir.clone()]).unwrap();
+            let watcher = Watcher::new(&[config_dir.clone()]).unwrap();
             drop(watcher);
         }
         let before = fd_count();
         for _ in 0..500 {
-            let watcher = Watcher::new(&[root.clone()], &[config_dir.clone()]).unwrap();
+            let watcher = Watcher::new(&[config_dir.clone()]).unwrap();
             assert_eq!(
                 watcher.wait(Duration::from_millis(1)).unwrap(),
                 Wake::Timeout
@@ -1217,31 +1249,8 @@ mod device {
         fs::create_dir_all(&module_dir).unwrap();
         let paths = Paths::new(module_dir);
         let config_path = config_dir.join("config.json");
-        let db = crate::packages::load().expect("package database");
-        // Pick any two distinct in-range app packages on this device.
-        let mut chosen = None;
-        'outer: for caller in db.entries() {
-            if !(10000..=19999).contains(&caller.appid)
-                || caller.name == hma::MANAGER_PACKAGE
-                || hma::is_reserved(&caller.name)
-            {
-                continue;
-            }
-            for target in db.entries() {
-                if (10000..=19999).contains(&target.appid)
-                    && target.name != caller.name
-                    && !hma::is_reserved(&target.name)
-                {
-                    chosen = Some((caller.name.clone(), target.name.clone()));
-                    break 'outer;
-                }
-            }
-        }
-        let (caller, target) = chosen.expect("at least two app packages");
-        let doc = serde_json::to_vec(&json!({
-            "scope": {caller.clone(): {"extraAppList": [target.clone()]}}
-        }))
-        .unwrap();
+        let (caller, target) = pick_app_pair();
+        let doc = scope_doc(&caller, &target);
         fs::write(&config_path, &doc).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
@@ -1288,8 +1297,9 @@ mod device {
             .expect("apply after empty scope");
         assert_eq!(after_empty, first);
 
-        // Removing the whole config directory also clears and requires a
-        // fresh watch when it returns.
+        // Removing the whole config directory also clears. Root directories
+        // are no longer watched, so a recreated directory is picked up by the
+        // periodic stamp check rather than an inotify event.
         fs::remove_dir_all(&config_dir).unwrap();
         let cleared_again = rx
             .recv_timeout(Duration::from_secs(5))
@@ -1297,10 +1307,6 @@ mod device {
         assert!(cleared_again.is_empty());
         fs::create_dir_all(&config_dir).unwrap();
         fs::write(&config_path, &doc).unwrap();
-        let restored_again = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("second restored apply");
-        assert_eq!(restored_again, first);
 
         let send = |id: &str, command: RequestCommand| {
             state::write_atomic(
@@ -1628,9 +1634,9 @@ mod device {
     #[test]
     fn wait_returns_promptly_with_no_events() {
         let dir = Fixture::new("timeout");
-        let root = dir.0.join("misc");
-        fs::create_dir_all(&root).unwrap();
-        let watcher = Watcher::new(&[root], &[]).unwrap();
+        let watched = dir.0.join("hide_my_applist_idle");
+        fs::create_dir_all(&watched).unwrap();
+        let watcher = Watcher::new(&[watched]).unwrap();
         let start = Instant::now();
         assert_eq!(
             watcher.wait(Duration::from_millis(120)).unwrap(),
@@ -1639,5 +1645,68 @@ mod device {
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(100));
         assert!(elapsed < Duration::from_secs(1));
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn daemon_periodic_check_detects_new_config_dir() {
+        use crate::daemon;
+        use crate::netlink::PolicyState;
+        use std::sync::Mutex;
+        let dir = Fixture::new("new-dir");
+        let root = dir.0.join("misc");
+        fs::create_dir_all(&root).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
+        let (caller, target) = pick_app_pair();
+        let doc = scope_doc(&caller, &target);
+
+        let kernel = Arc::new(Mutex::new(PolicyState {
+            generation: 0,
+            count: 0,
+        }));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let roots = vec![root.clone()];
+        let paths_thread = paths.clone();
+        let stop_thread = stop.clone();
+        let kernel_apply = kernel.clone();
+        let handle = std::thread::spawn(move || {
+            daemon::run_loop_for_test_with_query(
+                &roots,
+                &paths_thread,
+                &stop_thread,
+                move |pairs| {
+                    let mut state = kernel_apply.lock().unwrap();
+                    state.generation += 1;
+                    state.count = pairs.len() as u32;
+                    tx.send(pairs.to_vec())
+                        .map_err(|_| io::Error::other("closed"))?;
+                    Ok(())
+                },
+                move || Ok(*kernel.lock().unwrap()),
+                Duration::from_millis(300),
+            )
+        });
+
+        // No config directory yet: startup applies an empty table.
+        let initial = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial clear");
+        assert!(initial.is_empty());
+
+        // A new HMA config directory is discovered by the periodic stamp
+        // check without any root-directory inotify watch.
+        let config_dir = root.join("hide_my_applist_new");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), &doc).unwrap();
+        let applied = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("periodic discovery apply");
+        assert_eq!(applied.len(), 1);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
     }
 }
