@@ -11,7 +11,7 @@
 #pragma once
 
 #define MIN_APP_PROCESS_UID      10000
-#define MIN_ISOLATED_PROCESS_UID 90000
+#define MAX_APP_PROCESS_UID      19999
 
 static const int AID_USER_OFFSET = 100000;
 
@@ -50,18 +50,19 @@ static __always_inline bool getpriority_should_swap(int who)
 	int caller_appid = getpriority_appid(caller_uid);
 	int target_appid = getpriority_appid(target_uid);
 
-	// only filter appuid calls
-	if (unlikely(caller_appid < MIN_APP_PROCESS_UID))
+	// only filter appuid calls; isolated/system/special ranges stay visible
+	if (unlikely(caller_appid < MIN_APP_PROCESS_UID ||
+		     caller_appid > MAX_APP_PROCESS_UID))
 		return false;
 
 	/*
-	 * Isolated-process UIDs (90000-99999) are not package UIDs, so
-	 * hiding them protects nothing and only breaks processes probing
-	 * their own isolated services. It also fingerprints the module
-	 * through priority-syscall consistency checks.
+	 * Isolated-process UIDs (90000-99999) and other special ranges are
+	 * not package UIDs, so hiding them protects nothing and only breaks
+	 * processes probing their own isolated services. It also fingerprints
+	 * the module through priority-syscall consistency checks.
 	 */
 	if (unlikely(target_appid < MIN_APP_PROCESS_UID ||
-		     target_appid >= MIN_ISOLATED_PROCESS_UID))
+		     target_appid > MAX_APP_PROCESS_UID))
 		return false;
 
 	return true;
