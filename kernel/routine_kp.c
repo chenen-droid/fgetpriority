@@ -44,8 +44,7 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	kuid_t *p_uid = (kuid_t *)&PT_REGS_PARM1(regs);
 
-	if (getpriority_should_swap(*(int *)p_uid))
-		*(int *)p_uid = HIDDEN_PRIORITY_UID;
+	*(int *)p_uid = (int)fgp_getpriority_query_uid(*(int *)p_uid);
 
 	return 0;
 }

@@ -23,6 +23,7 @@ enum {
 	FGP_CMD_CHUNK,
 	FGP_CMD_COMMIT,
 	FGP_CMD_GET_STATE,
+	FGP_CMD_SET_NAMES,
 	__FGP_CMD_MAX,
 };
 #define FGP_CMD_MAX (__FGP_CMD_MAX - 1)
@@ -32,6 +33,8 @@ enum {
 
 #define FGP_POLICY_MAX_PAIRS 262144u
 #define FGP_POLICY_MAX_BYTES (FGP_POLICY_MAX_PAIRS * 8u)
+#define FGP_NAMES_MAX_BYTES 32768u
+#define FGP_NAME_MAX_LEN 255u
 
 /* Start a staged policy upload; bytes must be a multiple of 8. */
 struct fgp_reset {
@@ -49,6 +52,18 @@ struct fgp_state {
 	unsigned long long generation;
 	unsigned int count;
 	unsigned int reserved;
+};
+
+/*
+ * FGP_CMD_SET_NAMES blob: a sequence of records
+ *   struct fgp_name_rec { u32 appid; u16 name_len; u16 reserved; char name[]; }
+ * used to map an isolated process's package name back to its owner appId.
+ * A zero-length blob clears the table.
+ */
+struct fgp_name_rec {
+	unsigned int appid;
+	unsigned short name_len;
+	unsigned short reserved;
 };
 
 #endif /* __FGP_POLICY_UAPI_H */

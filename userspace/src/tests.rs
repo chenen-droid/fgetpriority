@@ -765,6 +765,7 @@ fn once_confirms_empty_and_invalid_results_before_reloading() {
         apps,
         packages: 0,
         pairs: Vec::new(),
+        names: Vec::new(),
     };
     // Invalid config triggers one reload; recovered rules are returned.
     let calls = Cell::new(0);

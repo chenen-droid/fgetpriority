@@ -30,12 +30,18 @@
 #include <asm/memory.h>
 #include <asm/syscall.h>
 
+#include <linux/atomic.h>
 #include <linux/compiler.h>
+#include <linux/cred.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/limits.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
+#include <linux/uidgid.h>
 #include <linux/ptrace.h>
 #include <linux/resource.h>
 #include <linux/string.h>
@@ -311,3 +317,50 @@ static inline void kfree_byref(void *buf) { kfree(*(void **)buf); }
 #define __offstack_flags(size, flags)	__scoped_kmalloc(size, flags)
 #define __offstack(size)		__scoped_kmalloc(size, GFP_KERNEL | __GFP_NOFAIL)
 #define __zoffstack(size)		__scoped_kmalloc(size, GFP_KERNEL | __GFP_NOFAIL | __GFP_ZERO)
+
+/*
+ * Branchless conditional select for the hot hook paths.  The C fallback is
+ * only used by host builds; ARM64 always emits a single csel so timing does
+ * not depend on the condition.
+ */
+static __always_inline unsigned int fgp_select_u32(unsigned int when_true,
+						   unsigned int when_false,
+						   unsigned int nonzero)
+{
+#if defined(__aarch64__)
+	unsigned int out;
+
+	asm("cmp\t%w3, #0\n\tcsel\t%w0, %w1, %w2, ne"
+	    : "=r"(out)
+	    : "r"(when_true), "r"(when_false), "r"(nonzero)
+	    : "cc");
+	return out;
+#else
+	return nonzero ? when_true : when_false;
+#endif
+}
+
+static __always_inline unsigned long fgp_select_ulong(unsigned long when_true,
+						      unsigned long when_false,
+						      unsigned int nonzero)
+{
+#if defined(__aarch64__)
+	unsigned long out;
+
+	asm("cmp\t%w3, #0\n\tcsel\t%0, %1, %2, ne"
+	    : "=r"(out)
+	    : "r"(when_true), "r"(when_false), "r"(nonzero)
+	    : "cc");
+	return out;
+#else
+	return nonzero ? when_true : when_false;
+#endif
+}
+
+static __always_inline unsigned int fgp_barrier_u32(unsigned int val)
+{
+#if defined(__aarch64__)
+	asm("" : "+r"(val));
+#endif
+	return val;
+}

@@ -220,6 +220,20 @@ struct Info {
 pub(crate) struct PackageCache {
     stamp: Option<config::FileStamp>,
     db: Option<PackageDb>,
+    names_sent: Option<Vec<netlink::NameEntry>>,
+}
+
+fn sync_names(cache: &mut PackageCache, names: &[netlink::NameEntry]) {
+    if cache.names_sent.as_deref() == Some(names) {
+        return;
+    }
+    match netlink::push_names(names) {
+        Ok(()) => cache.names_sent = Some(names.to_vec()),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            cache.names_sent = Some(names.to_vec());
+        }
+        Err(e) => eprintln!("fgp-sync: package name table sync failed: {e}"),
+    }
 }
 
 impl PackageCache {
@@ -263,6 +277,7 @@ fn observe(
 ) -> Observation {
     match sync::resolve_with(roots, || cache.load()) {
         Ok(resolved) => {
+            sync_names(cache, &resolved.names);
             let path = resolved.config_path.display().to_string();
             if resolved.is_empty_scope() {
                 *info = Some(Info {

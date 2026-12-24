@@ -300,7 +300,9 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 
 #include "arch.h"
 #include "arm64_branch_patch.h"
+#include "conflict.c"
 #include "policy.c"
+#include "tag.c"
 #include "routine.h"
 #include "routine_kp.c"
 #include "routine_raw.c"
@@ -314,14 +316,23 @@ static int __init fgetpriority_init(void)
 	if (err)
 		return err;
 #endif
-	int ret = fgp_policy_init();
-	if (ret)
+	int ret = fgp_conflict_init();
+	if (ret) {
+		pr_err("init: conflict guard failed: %d\n", ret);
 		return ret;
+	}
+	ret = fgp_policy_init();
+	if (ret) {
+		fgp_conflict_exit();
+		return ret;
+	}
 
 	ret = getpriority_hook_init();
 	pr_info("init: ret: %d\n", ret);
-	if (!ret)
+	if (!ret) {
+		fgp_tag_prime();
 		goto done;
+	}
 
 	pr_info("init: raw branch patching fail! falling back to kprobes!\n");
 	ret = getpriority_kp_init();
@@ -337,6 +348,7 @@ static int __init fgetpriority_init(void)
 	}
 #endif
 	fgp_policy_exit();
+	fgp_conflict_exit();
 	return ret;
 
 done:;
@@ -363,7 +375,9 @@ static void __exit fgetpriority_exit(void)
 		pr_err("%s: hook cleanup incomplete: %d\n", __func__, r);
 
 	getpriority_kp_exit();
+	fgp_tag_enable(false);
 	fgp_policy_exit();
+	fgp_conflict_exit();
 
 	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
 	if (ret)

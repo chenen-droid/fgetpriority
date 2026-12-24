@@ -10,15 +10,27 @@
 
 #pragma once
 
-#define MIN_APP_PROCESS_UID      10000
-#define MAX_APP_PROCESS_UID      19999
-#define MIN_ISOLATED_PROCESS_UID 90000
-#define MAX_ISOLATED_PROCESS_UID 99999
+#include <linux/mm.h>
+
+#define MIN_APP_PROCESS_UID		10000
+#define MAX_APP_PROCESS_UID		19999
+#define MAX_DOMAIN_PROCESS_UID		39999
+#define MIN_ISOLATED_PROCESS_UID	90000
+#define MAX_ISOLATED_PROCESS_UID	99999
 
 static const int AID_USER_OFFSET = 100000;
 
 /* (uid_t)-1 is unmappable; unlike an isolated UID, it cannot own tasks. */
 #define HIDDEN_PRIORITY_UID (-1)
+
+/*
+ * Bit 30 sits above 2 * UIDHASH_BITS for every Linux UIDHASH_BITS (<= 15),
+ * so __uidhashfn(uid | FGP_POLICY_UID_MASK_BIT) == __uidhashfn(uid) while
+ * the masked UID never matches a real user_struct or INVALID_UID.  Hidden
+ * lookups therefore take the same native find_user() hash-bucket walk as a
+ * genuinely absent UID instead of an extra free_uid()/NULL path.
+ */
+#define FGP_POLICY_UID_MASK_BIT (1u << 30)
 
 #ifdef TIF_SECCOMP
 #define is_seccomp_enabled() test_thread_flag(TIF_SECCOMP)
@@ -26,24 +38,30 @@ static const int AID_USER_OFFSET = 100000;
 #define is_seccomp_enabled() (!!current->seccomp.mode)
 #endif
 
-static __always_inline int getpriority_appid(int uid)
+/*
+ * Reduce a global kuid to its Android appId.  Multi-user UIDs are reduced
+ * modulo AID_USER_OFFSET, and the sandbox/pcc domains (20000..39999) fold
+ * onto the owning app (10000..19999) as new_off % 10000.  The modulo and
+ * domain fold are computed unconditionally and selected with csel so no
+ * branch reveals whether a UID sits across the 10000/20000/40000 boundaries.
+ */
+static __always_inline int getpriority_normalize_appid(int uid)
 {
-	/*
-	 * Unconditional modulo compiles to a branchless sequence, so latency
-	 * does not reveal whether a UID sits below a multi-user boundary.
-	 * Negative (invalid) UIDs stay negative and fail the range check,
-	 * matching the previous early-return behaviour.
-	 */
-	return uid % AID_USER_OFFSET;
+	int off = uid % AID_USER_OFFSET;
+	int folded = MIN_APP_PROCESS_UID + (off % 10000);
+	unsigned int in_domain = (unsigned int)(off >= MIN_APP_PROCESS_UID) &
+				 (unsigned int)(off <= MAX_DOMAIN_PROCESS_UID);
+
+	return (int)fgp_select_u32((unsigned int)folded,
+				   (unsigned int)off, in_domain);
 }
 
 /*
- * Map an isolated-process caller back to its owning app. Isolated services
- * started with useAppZygote=true are forked from an app_zygote process whose
- * UID is the host app's UID, so the real parent's appId identifies the
- * caller. Callers whose parent is not an app process (e.g. zygote for
- * useAppZygote=false isolated services) have no owner here and return 0;
- * they stay fail-open.
+ * Map an isolated-process caller back to its owning app through the
+ * app_zygote parent.  Services started with useAppZygote=true are forked
+ * from an app_zygote process whose UID is the host app's UID, so the real
+ * parent's appId identifies the caller.  Returns 0 when the parent is not
+ * an app process.
  */
 static __always_inline int getpriority_isolated_owner_appid(void)
 {
@@ -54,7 +72,7 @@ static __always_inline int getpriority_isolated_owner_appid(void)
 	parent = rcu_dereference(current->real_parent);
 	if (parent) {
 		int parent_uid = task_uid(parent).val;
-		int parent_appid = getpriority_appid(parent_uid);
+		int parent_appid = getpriority_normalize_appid(parent_uid);
 
 		if (parent_appid >= MIN_APP_PROCESS_UID &&
 		    parent_appid <= MAX_APP_PROCESS_UID)
@@ -65,50 +83,109 @@ static __always_inline int getpriority_isolated_owner_appid(void)
 	return owner;
 }
 
-static __always_inline bool getpriority_should_swap(int who)
+/*
+ * Last-resort owner lookup for isolated services forked directly from
+ * zygote (useAppZygote=false).  Android sets argv[0] to the package/process
+ * name (e.g. "com.example:svc"), which the userspace daemon maps back to an
+ * appId in the package-name table.  getpriority() runs under rcu_read_lock,
+ * so the copy must be nofault and never sleep.
+ */
+static __always_inline int getpriority_cmdline_appid(void)
 {
-	/*
-	 * kuid_t is already a global kernel UID; Android multi-user UIDs are
-	 * userId * AID_USER_OFFSET + appId. Classify by appId so secondary-user
-	 * system/isolated UIDs are not mistaken for package UIDs.
-	 */
+	char buf[64];
+	struct mm_struct *mm = current->mm;
+	unsigned long start, end;
+	size_t len;
+	int i;
+
+	if (!mm)
+		return 0;
+	start = READ_ONCE(mm->arg_start);
+	end = READ_ONCE(mm->arg_end);
+	if (!start || end <= start)
+		return 0;
+	len = (size_t)(end - start);
+	if (len >= sizeof(buf))
+		len = sizeof(buf) - 1;
+	memset(buf, 0, sizeof(buf));
+	if (copy_from_user_nofault(buf, (const void __user *)start, len) != 0)
+		return 0;
+	buf[sizeof(buf) - 1] = '\0';
+	for (i = 0; i < (int)sizeof(buf) - 1; i++) {
+		if (buf[i] == '\0' || buf[i] == ':' || buf[i] == ' ')
+			break;
+	}
+	if (i <= 0)
+		return 0;
+	return (int)fgp_policy_appid_by_name(buf, (unsigned int)i);
+}
+
+static __always_inline int getpriority_caller_appid(int caller_uid)
+{
+	unsigned int tag;
+	int appid;
+
+	if (fgp_tag_active()) {
+		tag = fgp_tag_current();
+		if (tag) {
+			unsigned int tagged = (unsigned int)MIN_APP_PROCESS_UID +
+					      tag - 1u;
+
+			if (tagged >= MIN_APP_PROCESS_UID &&
+			    tagged <= MAX_APP_PROCESS_UID)
+				return (int)tagged;
+		}
+	}
+
+	appid = getpriority_normalize_appid(caller_uid);
+	if (appid >= MIN_ISOLATED_PROCESS_UID &&
+	    appid <= MAX_ISOLATED_PROCESS_UID) {
+		int owner = getpriority_isolated_owner_appid();
+
+		if (!owner) {
+			owner = getpriority_cmdline_appid();
+			if (owner)
+				fgp_tag_name_pending((unsigned int)owner);
+		}
+		if (owner)
+			return owner;
+	}
+	return appid;
+}
+
+/*
+ * Return 0 when the query is allowed to proceed unchanged, or the masked
+ * UID (target | FGP_POLICY_UID_MASK_BIT) that native find_user() will treat
+ * as absent.  All target UIDs of a ruled caller execute the same policy
+ * lookup and branchless selects; hidden and visible queries take the same
+ * native find_user() path.
+ */
+static __always_inline unsigned int fgp_getpriority_replacement(int who)
+{
 	int caller_uid = current_uid().val;
-	int target_uid = who;
-	int caller_appid = getpriority_appid(caller_uid);
-	int target_appid = getpriority_appid(target_uid);
-	int owner_appid = getpriority_isolated_owner_appid();
-	bool isolated = (caller_appid >= MIN_ISOLATED_PROCESS_UID) &
-			(caller_appid <= MAX_ISOLATED_PROCESS_UID);
-	bool has_owner = (owner_appid >= MIN_APP_PROCESS_UID) &
-			 (owner_appid <= MAX_APP_PROCESS_UID);
+	unsigned int target = (unsigned int)who;
+	int caller_appid = getpriority_caller_appid(caller_uid);
+	int target_appid = getpriority_normalize_appid((int)target);
+	unsigned int hidden;
+	unsigned int eligible;
+	unsigned int mask;
 
-	/*
-	 * Resolve isolated callers to the host app so HMA-OSS rules still
-	 * apply when the query comes from an isolated service. Done
-	 * unconditionally and selected with a mask to keep the normal-caller
-	 * timing identical (see B14 below).
-	 */
-	caller_appid = (isolated & has_owner) ? owner_appid : caller_appid;
+	hidden = (unsigned int)fgp_policy_should_hide(
+		(unsigned int)caller_appid, (unsigned int)target_appid);
+	eligible = (unsigned int)is_seccomp_enabled() &
+		   (unsigned int)(caller_appid != target_appid) &
+		   (unsigned int)(caller_appid >= MIN_APP_PROCESS_UID) &
+		   (unsigned int)(caller_appid <= MAX_APP_PROCESS_UID) &
+		   (unsigned int)(target_appid >= MIN_APP_PROCESS_UID) &
+		   (unsigned int)(target_appid <= MAX_APP_PROCESS_UID);
+	mask = fgp_barrier_u32(eligible & hidden);
+	return fgp_select_u32(target | FGP_POLICY_UID_MASK_BIT, 0u, mask);
+}
 
-	/*
-	 * HMA-OSS resolves which app UIDs a caller must not see into pairs;
-	 * with no policy loaded this fails open, so a sweep sees a normal
-	 * system instead of every app UID returning ESRCH.
-	 *
-	 * Always perform the policy lookup, regardless of seccomp state,
-	 * self-query or UID range, and mask the result at the end. Early
-	 * returns based on the UID range made a query across the UID 10000 or
-	 * 20000 boundary measurably faster than one inside it, which is a
-	 * timing side channel revealing the UID-range gate (honeypot B14).
-	 */
-	bool hidden = fgp_policy_should_hide((unsigned int)caller_appid,
-					     (unsigned int)target_appid);
-	bool eligible = is_seccomp_enabled() &
-			(caller_uid != target_uid) &
-			(caller_appid >= MIN_APP_PROCESS_UID) &
-			(caller_appid <= MAX_APP_PROCESS_UID) &
-			(target_appid >= MIN_APP_PROCESS_UID) &
-			(target_appid <= MAX_APP_PROCESS_UID);
+static __always_inline unsigned int fgp_getpriority_query_uid(int who)
+{
+	unsigned int original = (unsigned int)who;
+	unsigned int replacement = fgp_getpriority_replacement(who);
 
-	return eligible & hidden;
+	return fgp_select_u32(replacement, original, replacement);
 }

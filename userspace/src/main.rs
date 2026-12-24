@@ -104,6 +104,14 @@ fn print_dump(resolved: &Resolved) {
     }
 }
 
+fn push_names_best_effort(names: &[netlink::NameEntry]) {
+    if let Err(e) = netlink::push_names(names) {
+        if e.kind() != std::io::ErrorKind::Unsupported {
+            eprintln!("fgp-sync: name table sync failed: {e}");
+        }
+    }
+}
+
 fn run_once_direct(dump: bool) -> ExitCode {
     if dump {
         return match sync::resolve(&roots()) {
@@ -120,27 +128,31 @@ fn run_once_direct(dump: bool) -> ExitCode {
     let roots = roots();
     let result = confirm_once(sync::resolve(&roots), CONFIRM, || sync::resolve(&roots));
     match result {
-        Ok(resolved) => match netlink::push_policy(&resolved.pairs) {
-            Ok(()) => {
-                if resolved.is_empty_scope() {
-                    eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
-                } else {
-                    eprintln!(
-                        "fgp-sync: {} pair(s) from {} app config(s): applied",
-                        resolved.pairs.len(),
-                        resolved.apps
-                    );
+        Ok(resolved) => {
+            push_names_best_effort(&resolved.names);
+            match netlink::push_policy(&resolved.pairs) {
+                Ok(()) => {
+                    if resolved.is_empty_scope() {
+                        eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
+                    } else {
+                        eprintln!(
+                            "fgp-sync: {} pair(s) from {} app config(s): applied",
+                            resolved.pairs.len(),
+                            resolved.apps
+                        );
+                    }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(e) => {
+                    eprintln!("fgp-sync: {e}");
+                    ExitCode::FAILURE
+                }
             }
-            Err(e) => {
-                eprintln!("fgp-sync: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        }
         Err(ResolveError::Config(message)) => {
             eprintln!("fgp-sync: {message}");
             // Revoke any stale table instead of leaving old rules active.
+            push_names_best_effort(&[]);
             match netlink::push_policy(&[]) {
                 Ok(()) => {
                     eprintln!("fgp-sync: stale policy cleared");
@@ -199,6 +211,7 @@ fn command_clear(paths: &Paths) -> ExitCode {
             }
         };
     }
+    push_names_best_effort(&[]);
     let push = netlink::push_policy(&[]);
     let paused = paths.set_paused();
     match (push, paused) {

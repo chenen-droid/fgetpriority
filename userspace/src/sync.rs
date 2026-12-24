@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::config;
 use crate::hma;
+use crate::netlink::NameEntry;
 use crate::packages::{self, PackageDb};
 use crate::policy::{self, Pair};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 pub struct Resolved {
@@ -10,6 +12,21 @@ pub struct Resolved {
     pub apps: usize,
     pub packages: usize,
     pub pairs: Vec<Pair>,
+    pub names: Vec<NameEntry>,
+}
+
+fn build_names(pairs: &[Pair], db: &PackageDb) -> Vec<NameEntry> {
+    let callers: BTreeSet<u32> = pairs.iter().map(|pair| pair.caller).collect();
+    let mut names = Vec::new();
+    for appid in callers {
+        if let Some(package) = db.entries().iter().find(|pkg| pkg.appid == appid) {
+            names.push(NameEntry {
+                appid,
+                name: package.name.clone(),
+            });
+        }
+    }
+    names
 }
 
 impl Resolved {
@@ -48,15 +65,18 @@ where
             apps: 0,
             packages: 0,
             pairs: Vec::new(),
+            names: Vec::new(),
         });
     }
     let db = load_packages().map_err(ResolveError::Other)?;
     let pairs = policy::build(&rules, &db)
         .map_err(|e| ResolveError::Other(format!("policy too large: {e}")))?;
+    let names = build_names(&pairs, &db);
     Ok(Resolved {
         config_path: found.path,
         apps: rules.app_count(),
         packages: db.len(),
         pairs,
+        names,
     })
 }

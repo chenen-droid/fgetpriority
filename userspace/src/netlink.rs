@@ -7,6 +7,8 @@ pub const APP_UID_MIN: u32 = 10000;
 pub const APP_UID_MAX: u32 = 19999;
 pub const MAX_PAIRS: usize = 262144;
 pub const MAX_BYTES: usize = MAX_PAIRS * 8;
+const MAX_NAME_BYTES: usize = 32768;
+const MAX_NAME_LEN: usize = 255;
 
 const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
@@ -18,12 +20,19 @@ const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 const FGP_CMD_GET_STATE: u8 = 4;
+const FGP_CMD_SET_NAMES: u8 = 5;
 const STATE_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyState {
     pub generation: u64,
     pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameEntry {
+    pub appid: u32,
+    pub name: String,
 }
 
 const NLMSG_HDRLEN: usize = 16;
@@ -226,6 +235,36 @@ fn encode_pairs(pairs: &[Pair]) -> Vec<u8> {
     out
 }
 
+fn encode_names(names: &[NameEntry]) -> Result<Vec<u8>, std::io::Error> {
+    let mut out = Vec::new();
+    for entry in names {
+        if !(APP_UID_MIN..=APP_UID_MAX).contains(&entry.appid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("name entry appid out of range: {}", entry.appid),
+            ));
+        }
+        let len = entry.name.len();
+        if len == 0 || len > MAX_NAME_LEN {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid package name length: {len}"),
+            ));
+        }
+        if out.len() + 8 + len > MAX_NAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "package name table too large",
+            ));
+        }
+        out.extend_from_slice(&entry.appid.to_ne_bytes());
+        out.extend_from_slice(&(len as u16).to_ne_bytes());
+        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(entry.name.as_bytes());
+    }
+    Ok(out)
+}
+
 fn reset_blob(total_bytes: usize) -> [u8; 4] {
     (total_bytes as u32).to_ne_bytes()
 }
@@ -415,6 +454,17 @@ mod socket {
         Ok(())
     }
 
+    pub fn push_names(names: &[NameEntry]) -> io::Result<()> {
+        let data = encode_names(names)?;
+        let sock =
+            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
+        let family = resolve_family(&sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
+        request(&sock, family, FGP_CMD_SET_NAMES, Some(&data), 2)
+            .map_err(|e| io::Error::new(e.kind(), format!("set names failed: {e}")))?;
+        Ok(())
+    }
+
     pub fn query_state() -> io::Result<PolicyState> {
         let sock =
             Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
@@ -449,7 +499,15 @@ mod socket {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use socket::{push_policy, query_state};
+pub use socket::{push_names, push_policy, query_state};
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "generic netlink requires Linux or Android",
+    ))
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {

@@ -26,7 +26,20 @@ struct fgp_policy {
 	struct fgp_pair pairs[];
 };
 
+struct fgp_name_entry {
+	unsigned int appid;
+	unsigned short off;
+	unsigned short len;
+};
+
+struct fgp_names {
+	unsigned int count;
+	unsigned int strings_len;
+	struct fgp_name_entry entries[];
+};
+
 static struct fgp_policy __rcu *fgp_active_policy;
+static struct fgp_names __rcu *fgp_active_names;
 static DEFINE_MUTEX(fgp_policy_lock);
 static void *fgp_staging;
 static unsigned int fgp_staging_total;
@@ -34,12 +47,15 @@ static unsigned int fgp_staging_len;
 static bool fgp_staging_active;
 static unsigned long long fgp_generation;
 
+static const char *fgp_names_strings(const struct fgp_names *names)
+{
+	return (const char *)(names->entries + names->count);
+}
+
 static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 {
 	struct fgp_policy *policy;
-	const struct fgp_pair *hit = NULL;
-	unsigned int lo = 0, hi = 0, count;
-	bool found;
+	unsigned int lo = 0, hi = 0, count, idx = 0, found = 0;
 
 	rcu_read_lock();
 	policy = rcu_dereference(fgp_active_policy);
@@ -48,26 +64,64 @@ static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 	count = hi;
 
 	/*
-	 * Full lower-bound search: the number of iterations depends only on
-	 * the table size, not on whether (caller, target) is present, so the
-	 * lookup time does not reveal policy membership or the target range.
+	 * Full lower-bound search with branchless index updates: the number
+	 * of iterations depends only on the table size, not on whether
+	 * (caller, target) is present, so the lookup time does not reveal
+	 * policy membership or the target range (honeypot B14).
 	 */
 	while (lo < hi) {
 		unsigned int mid = lo + (hi - lo) / 2;
 		const struct fgp_pair *pair = &policy->pairs[mid];
-		bool less = (pair->caller < caller) |
-			    ((pair->caller == caller) & (pair->target < target));
+		unsigned int less =
+			(unsigned int)(pair->caller < caller) |
+			((unsigned int)(pair->caller == caller) &
+			 (unsigned int)(pair->target < target));
 
-		lo = less ? mid + 1 : lo;
-		hi = less ? hi : mid;
+		lo = fgp_select_u32(mid + 1, lo, less);
+		hi = fgp_select_u32(hi, mid, less);
 	}
 
-	if (policy && lo < count)
-		hit = &policy->pairs[lo];
-	found = hit && hit->caller == caller && hit->target == target;
+	if (policy && count) {
+		unsigned int valid = (unsigned int)(lo < count);
+		const struct fgp_pair *hit;
 
+		idx = fgp_select_u32(lo, 0, valid);
+		hit = &policy->pairs[idx];
+		found = valid &
+			(unsigned int)(hit->caller == caller) &
+			(unsigned int)(hit->target == target);
+	}
 	rcu_read_unlock();
-	return found;
+	return found != 0;
+}
+
+static unsigned int fgp_policy_appid_by_name(const char *name,
+					     unsigned int len)
+{
+	struct fgp_names *names;
+	const char *strings;
+	unsigned int appid = 0;
+	unsigned int i;
+
+	if (!name || !len)
+		return 0;
+
+	rcu_read_lock();
+	names = rcu_dereference(fgp_active_names);
+	if (names) {
+		strings = fgp_names_strings(names);
+		for (i = 0; i < names->count; i++) {
+			const struct fgp_name_entry *ent = &names->entries[i];
+
+			if (ent->len == len &&
+			    memcmp(strings + ent->off, name, len) == 0) {
+				appid = ent->appid;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return appid;
 }
 
 static int fgp_genl_version_ok(struct genl_info *info)
@@ -251,11 +305,103 @@ static int fgp_cmd_get_state(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_reply(reply, info);
 }
 
+static bool fgp_package_name_valid(const char *name, unsigned int len)
+{
+	unsigned int i;
+
+	if (!len || len > FGP_NAME_MAX_LEN)
+		return false;
+	for (i = 0; i < len; i++) {
+		char c = name[i];
+
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		    c == '-')
+			continue;
+		return false;
+	}
+	return true;
+}
+
+static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
+{
+	const void *blob;
+	struct fgp_names *new_names = NULL;
+	struct fgp_names *old;
+	unsigned int len, off = 0, count = 0, strings_len = 0, i = 0;
+	char *strings;
+	size_t bytes;
+
+	if (fgp_genl_version_ok(info))
+		return -EPROTONOSUPPORT;
+	blob = fgp_blob(info, &len);
+	if (!blob || len > FGP_NAMES_MAX_BYTES)
+		return -EINVAL;
+
+	while (off < len) {
+		struct fgp_name_rec rec;
+
+		if (len - off < sizeof(rec))
+			return -EINVAL;
+		memcpy(&rec, blob + off, sizeof(rec));
+		off += sizeof(rec);
+		if (!rec.name_len || rec.name_len > FGP_NAME_MAX_LEN ||
+		    len - off < rec.name_len)
+			return -EINVAL;
+		if (rec.appid < FGP_APP_UID_MIN || rec.appid > FGP_APP_UID_MAX)
+			return -EINVAL;
+		if (!fgp_package_name_valid(blob + off, rec.name_len))
+			return -EINVAL;
+		off += rec.name_len;
+		strings_len += rec.name_len;
+		count++;
+	}
+
+	if (count) {
+		bytes = sizeof(*new_names) +
+			count * sizeof(struct fgp_name_entry) + strings_len;
+		new_names = kvzalloc(bytes, GFP_KERNEL);
+		if (!new_names)
+			return -ENOMEM;
+		new_names->count = count;
+		new_names->strings_len = strings_len;
+		strings = (char *)(new_names->entries + count);
+
+		off = 0;
+		strings_len = 0;
+		while (off < len && i < count) {
+			struct fgp_name_rec rec;
+
+			memcpy(&rec, blob + off, sizeof(rec));
+			off += sizeof(rec);
+			memcpy(strings + strings_len, blob + off, rec.name_len);
+			new_names->entries[i].appid = rec.appid;
+			new_names->entries[i].off = strings_len;
+			new_names->entries[i].len = rec.name_len;
+			off += rec.name_len;
+			strings_len += rec.name_len;
+			i++;
+		}
+	}
+
+	mutex_lock(&fgp_policy_lock);
+	old = rcu_access_pointer(fgp_active_names);
+	rcu_assign_pointer(fgp_active_names, new_names);
+	mutex_unlock(&fgp_policy_lock);
+
+	if (old) {
+		synchronize_rcu();
+		kvfree(old);
+	}
+	return 0;
+}
+
 static const struct genl_ops fgp_genl_ops[] = {
 	{ .cmd = FGP_CMD_RESET, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_reset },
 	{ .cmd = FGP_CMD_CHUNK, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_chunk },
 	{ .cmd = FGP_CMD_COMMIT, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_commit },
 	{ .cmd = FGP_CMD_GET_STATE, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_get_state },
+	{ .cmd = FGP_CMD_SET_NAMES, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_names },
 };
 
 static struct genl_family fgp_genl_family = {
@@ -285,12 +431,15 @@ static int fgp_policy_init(void)
 static void fgp_policy_exit(void)
 {
 	struct fgp_policy *old;
+	struct fgp_names *old_names;
 
 	genl_unregister_family(&fgp_genl_family);
 
 	mutex_lock(&fgp_policy_lock);
 	old = rcu_access_pointer(fgp_active_policy);
 	RCU_INIT_POINTER(fgp_active_policy, NULL);
+	old_names = rcu_access_pointer(fgp_active_names);
+	RCU_INIT_POINTER(fgp_active_names, NULL);
 	vfree(fgp_staging);
 	fgp_staging = NULL;
 	fgp_staging_total = 0;
@@ -298,8 +447,9 @@ static void fgp_policy_exit(void)
 	fgp_staging_active = false;
 	mutex_unlock(&fgp_policy_lock);
 
-	if (old) {
+	if (old || old_names) {
 		synchronize_rcu();
 		kvfree(old);
+		kvfree(old_names);
 	}
 }
