@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_MODULE_DIR: &str = "/data/adb/modules/fgetpriority";
+pub const DEFAULT_MODULE_DIR: &str = "/data/adb/modules/fgetpriority-next";
 /// Control requests older than this are considered abandoned and ignored.
 pub const REQUEST_MAX_AGE_MS: u64 = 30_000;
 
