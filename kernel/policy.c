@@ -37,31 +37,35 @@ static unsigned long long fgp_generation;
 static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 {
 	struct fgp_policy *policy;
-	bool found = false;
+	const struct fgp_pair *hit = NULL;
+	unsigned int lo = 0, hi = 0, count;
+	bool found;
 
 	rcu_read_lock();
 	policy = rcu_dereference(fgp_active_policy);
-	if (policy && policy->count) {
-		unsigned int lo = 0, hi = policy->count;
+	if (policy)
+		hi = policy->count;
+	count = hi;
 
-		while (lo < hi) {
-			unsigned int mid = lo + (hi - lo) / 2;
-			const struct fgp_pair *pair = &policy->pairs[mid];
+	/*
+	 * Full lower-bound search: the number of iterations depends only on
+	 * the table size, not on whether (caller, target) is present, so the
+	 * lookup time does not reveal policy membership or the target range.
+	 */
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+		const struct fgp_pair *pair = &policy->pairs[mid];
+		bool less = (pair->caller < caller) |
+			    ((pair->caller == caller) & (pair->target < target));
 
-			if (pair->caller < caller) {
-				lo = mid + 1;
-			} else if (pair->caller > caller) {
-				hi = mid;
-			} else if (pair->target < target) {
-				lo = mid + 1;
-			} else if (pair->target > target) {
-				hi = mid;
-			} else {
-				found = true;
-				break;
-			}
-		}
+		lo = less ? mid + 1 : lo;
+		hi = less ? hi : mid;
 	}
+
+	if (policy && lo < count)
+		hit = &policy->pairs[lo];
+	found = hit && hit->caller == caller && hit->target == target;
+
 	rcu_read_unlock();
 	return found;
 }
