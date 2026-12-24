@@ -112,6 +112,22 @@ jobs:
           path: module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
           if-no-files-found: error
 
+      - name: Create update.json
+        run: |
+            set -euo pipefail
+            VERSION="${{ steps.zip.outputs.VERSION }}"
+            VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
+            ZIP="fgetpriority_${VERSION}.zip"
+            cat > module/update.json <<EOF
+            {
+              "version": "${VERSION}",
+              "versionCode": ${VERSION_CODE},
+              "zipUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/${ZIP}",
+              "changelog": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${VERSION}"
+            }
+            EOF
+            cat module/update.json
+
       - name: Upload to GitHub releases
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
@@ -122,3 +138,4 @@ jobs:
           body: "${{ github.event.head_commit.message }}"
           files: |
             module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
+            module/update.json

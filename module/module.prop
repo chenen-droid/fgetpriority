@@ -4,3 +4,4 @@ version=v0.0.8
 versionCode=8
 author=xx, frknkrc44, chenen-droid
 description=A kernel module to hide some syscall results.
+updateJson=https://github.com/chenen-droid/fgetpriority/releases/latest/download/update.json
