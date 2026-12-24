@@ -545,6 +545,31 @@ mod tests {
     }
 
     #[test]
+    fn encodes_name_table_records() {
+        let names = [
+            NameEntry {
+                appid: 10372,
+                name: "com.scdetector.app".to_string(),
+            },
+            NameEntry {
+                appid: 10001,
+                name: "a.b".to_string(),
+            },
+        ];
+        let buf = encode_names(&names).unwrap();
+        assert_eq!(get_u32(&buf, 0), 10372);
+        assert_eq!(get_u16(&buf, 4) as usize, "com.scdetector.app".len());
+        assert_eq!(get_u16(&buf, 6), 0);
+        assert_eq!(&buf[8..8 + 18], b"com.scdetector.app");
+        let off = 8 + 18;
+        assert_eq!(get_u32(&buf, off), 10001);
+        assert_eq!(get_u16(&buf, off + 4) as usize, 3);
+        assert_eq!(get_u16(&buf, off + 6), 0);
+        assert_eq!(&buf[off + 8..off + 11], b"a.b");
+        assert_eq!(buf.len(), off + 11);
+    }
+
+    #[test]
     fn command_layout_carries_blob_and_alignment() {
         let blob = [1u8, 2, 3, 4, 5];
         let buf = encode_command(0x42, FGP_CMD_CHUNK, Some(&blob), 99);

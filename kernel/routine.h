@@ -47,13 +47,12 @@ static const int AID_USER_OFFSET = 100000;
  */
 static __always_inline int getpriority_normalize_appid(int uid)
 {
-	int off = uid % AID_USER_OFFSET;
-	int folded = MIN_APP_PROCESS_UID + (off % 10000);
-	unsigned int in_domain = (unsigned int)(off >= MIN_APP_PROCESS_UID) &
-				 (unsigned int)(off <= MAX_DOMAIN_PROCESS_UID);
+	unsigned int off = (unsigned int)uid % 100000u;
+	unsigned int folded = 10000u + (off % 10000u);
+	unsigned int in_domain = (unsigned int)(off >= 10000u) &
+				 (unsigned int)(off < 40000u);
 
-	return (int)fgp_select_u32((unsigned int)folded,
-				   (unsigned int)off, in_domain);
+	return (int)fgp_select_u32(folded, off, in_domain);
 }
 
 /*

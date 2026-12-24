@@ -388,6 +388,13 @@ mod unix {
             d_hc_s.sd,
             t_stat(&d_hc_s)
         );
+        let h1_s = slice(&samples[CL_H1]);
+        let h2_s = slice(&samples[CL_H2]);
+        println!(
+            "    H1 - H2   (hidden vs hidden) : {:+.3} ns  sd {:.2}",
+            h1_s.mean - h2_s.mean,
+            h2_s.sd
+        );
         println!(
             "    X1 U1-L1  (9998->19998)      : {:+.3} ns  sd {:.2}  t {:.2}",
             d_x1_s.mean,

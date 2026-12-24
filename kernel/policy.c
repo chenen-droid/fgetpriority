@@ -55,41 +55,54 @@ static const char *fgp_names_strings(const struct fgp_names *names)
 static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 {
 	struct fgp_policy *policy;
-	unsigned int lo = 0, hi = 0, count, idx = 0, found = 0;
+	unsigned int lo = 0, hi = 0, count = 0, idx = 0, found = 0;
+	unsigned int steps = 0, step;
 
 	rcu_read_lock();
 	policy = rcu_dereference(fgp_active_policy);
-	if (policy)
+	if (policy) {
 		hi = policy->count;
-	count = hi;
-
-	/*
-	 * Full lower-bound search with branchless index updates: the number
-	 * of iterations depends only on the table size, not on whether
-	 * (caller, target) is present, so the lookup time does not reveal
-	 * policy membership or the target range (honeypot B14).
-	 */
-	while (lo < hi) {
-		unsigned int mid = lo + (hi - lo) / 2;
-		const struct fgp_pair *pair = &policy->pairs[mid];
-		unsigned int less =
-			(unsigned int)(pair->caller < caller) |
-			((unsigned int)(pair->caller == caller) &
-			 (unsigned int)(pair->target < target));
-
-		lo = fgp_select_u32(mid + 1, lo, less);
-		hi = fgp_select_u32(hi, mid, less);
+		count = hi;
 	}
 
-	if (policy && count) {
-		unsigned int valid = (unsigned int)(lo < count);
-		const struct fgp_pair *hit;
+	/*
+	 * Fixed-step lower-bound search: the loop count depends only on the
+	 * table size, not on any comparison result.  Once the window collapses
+	 * (lo == hi) further steps are masked no-ops, so every target UID
+	 * executes the same number of loads/comparisons (honeypot B14).
+	 */
+	while ((1u << steps) <= count && steps < 31)
+		steps++;
 
-		idx = fgp_select_u32(lo, 0, valid);
-		hit = &policy->pairs[idx];
-		found = valid &
-			(unsigned int)(hit->caller == caller) &
-			(unsigned int)(hit->target == target);
+	if (count) {
+		for (step = 0; step < steps; step++) {
+			unsigned int active = (unsigned int)(lo < hi);
+			unsigned int mid = lo + (hi - lo) / 2;
+			unsigned int safe_mid = fgp_select_u32(mid, count - 1,
+							       (unsigned int)(mid < count));
+			const struct fgp_pair *pair =
+				&policy->pairs[safe_mid];
+			unsigned int less =
+				(unsigned int)(pair->caller < caller) |
+				((unsigned int)(pair->caller == caller) &
+				 (unsigned int)(pair->target < target));
+
+			lo = fgp_select_u32(fgp_select_u32(mid + 1, lo, less),
+					    lo, active);
+			hi = fgp_select_u32(fgp_select_u32(hi, mid, less),
+					    hi, active);
+		}
+
+		{
+			unsigned int valid = (unsigned int)(lo < count);
+			const struct fgp_pair *hit;
+
+			idx = fgp_select_u32(lo, 0, valid);
+			hit = &policy->pairs[idx];
+			found = valid &
+				(unsigned int)(hit->caller == caller) &
+				(unsigned int)(hit->target == target);
+		}
 	}
 	rcu_read_unlock();
 	return found != 0;
