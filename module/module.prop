@@ -1,6 +1,6 @@
 id=fgetpriority-next
 name=fgetpriority-next
-version=v0.0.7
-versionCode=7
+version=v0.0.8
+versionCode=8
 author=xx, frknkrc44, chenen-droid
 description=A kernel module to hide some syscall results.
