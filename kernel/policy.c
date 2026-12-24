@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Modified by chenen-droid, 2026 (fgetpriority-next fork). */
 /*
  * HMA-OSS driven policy table for fgetpriority.
  *

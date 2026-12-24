@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Modified by chenen-droid, 2026 (fgetpriority-next fork). */
 /*
  * Shared wire format between fgetpriority's kernel policy table and the
  * userspace sync tool. Keep this header free of kernel-only types.

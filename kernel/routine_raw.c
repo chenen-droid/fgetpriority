@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Modified by chenen-droid, 2026 (fgetpriority-next fork). */
 /*
  * Copyright (C) 2026 \xx
  *

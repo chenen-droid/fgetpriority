@@ -1,5 +1,9 @@
 ## fgetpriority-next
 
+> **Modified fork**: This repository is a modified fork of
+> [aerath-stuff/fgetpriority](https://github.com/aerath-stuff/fgetpriority),
+> modified by [chenen-droid](https://github.com/chenen-droid) in 2026 under GPL-2.0.
+
 A small LKM for getpriority hiding, forked with HMA-OSS rule synchronization.
 
 ## How to use?
