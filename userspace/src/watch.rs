@@ -118,9 +118,18 @@ impl Watcher {
         Scan::None
     }
 
-    /// Wait up to `timeout` for a relevant event. Reading is always
-    /// non-blocking, so a descriptor never stalls the caller.
+    #[cfg(test)]
     pub fn wait(&self, timeout: Duration) -> io::Result<Wake> {
+        Self::wait_for(Some(self), timeout, None)
+    }
+
+    /// A negative fd lets the same atomic signal wait handle pause, debounce
+    /// and a missing inotify instance. An interrupted wait returns to the loop.
+    pub fn wait_for(
+        watcher: Option<&Self>,
+        timeout: Duration,
+        wait_mask: Option<&libc::sigset_t>,
+    ) -> io::Result<Wake> {
         let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 8192];
         loop {
@@ -128,26 +137,34 @@ impl Watcher {
             if remaining.is_zero() {
                 return Ok(Wake::Timeout);
             }
-            let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let ts = libc::timespec {
+                tv_sec: remaining.as_secs() as libc::time_t,
+                tv_nsec: remaining.subsec_nanos() as libc::c_long,
+            };
             let mut pfd = libc::pollfd {
-                fd: self.fd,
+                fd: watcher.map_or(-1, |w| w.fd),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: pfd is a single valid pollfd and self.fd lives for the call.
-            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            // Unblock SIGUSR1 atomically with sleeping, including retries
+            // after unrelated inotify traffic.
+            let mask = wait_mask.map_or(std::ptr::null(), std::ptr::from_ref);
+            let rc = unsafe { libc::ppoll(&mut pfd, 1, &ts, mask) };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
             if rc == 0 {
                 return Ok(Wake::Timeout);
             }
+            let Some(watcher) = watcher else {
+                return Ok(Wake::Timeout);
+            };
             if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 return Ok(Wake::Reattach);
             }
             loop {
                 let n = unsafe {
-                    libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    libc::read(watcher.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
                 };
                 if n < 0 {
                     let e = io::Error::last_os_error();
@@ -162,7 +179,7 @@ impl Watcher {
                 if n == 0 {
                     break;
                 }
-                match self.scan(&buf[..n as usize]) {
+                match watcher.scan(&buf[..n as usize]) {
                     Scan::Activity => return Ok(Wake::Changed),
                     Scan::Reattach => return Ok(Wake::Reattach),
                     Scan::None => {}

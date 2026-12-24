@@ -170,13 +170,17 @@ impl PackageDb {
 /// buffered is accepted even if a descendant still holds the pipe open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
+    capture(Command::new("/system/bin/cmd").args(args), CMD_TIMEOUT)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn capture(command: &mut Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
     use std::io;
     use std::os::fd::AsRawFd;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    let mut child = Command::new("/system/bin/cmd")
-        .args(args)
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -196,7 +200,8 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let deadline = Instant::now() + CMD_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let mut exit_delay = Duration::from_millis(2);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -249,6 +254,10 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
                     return None;
                 }
             };
+            if status.is_some() && !eof {
+                // The final write may have raced our non-blocking read.
+                continue;
+            }
         }
         if let Some(status) = status {
             if !status.success() {
@@ -263,7 +272,10 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
             return None;
         }
         if eof {
-            thread::sleep(remaining.min(CMD_POLL));
+            // EOF often precedes process exit by a fraction of a millisecond.
+            // Back off if the child stays alive after closing its output.
+            thread::sleep(remaining.min(exit_delay));
+            exit_delay = (exit_delay * 2).min(CMD_POLL);
         } else {
             let ms = remaining
                 .min(CMD_POLL)
@@ -284,6 +296,30 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn shell(script: &str, timeout: Duration) -> Option<Vec<u8>> {
+        capture(Command::new("sh").args(["-c", script]), timeout)
+    }
+
+    #[test]
+    fn closed_stdout_still_requires_successful_exit() {
+        let prefix = "printf ok; exec 1>&-; sleep 0.04";
+        assert_eq!(shell(prefix, CMD_TIMEOUT).as_deref(), Some(&b"ok"[..]));
+        assert!(shell(&format!("{prefix}; exit 7"), CMD_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn closed_stdout_does_not_extend_child_deadline() {
+        let start = Instant::now();
+        assert!(shell("exec 1>&-; exec sleep 3", Duration::from_millis(120)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
 

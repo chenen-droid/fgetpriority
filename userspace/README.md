@@ -6,6 +6,8 @@ former C implementation while keeping the same command line.
 
 ## Build
 
+Use Rust 1.89 or later for the standard library file locking API.
+
 ```sh
 # Android ARM64 (uses the NDK clang as linker)
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
@@ -32,12 +34,10 @@ With no mode flag, `--once` is the default.
   writing anything.
 - `--daemon`: keep watching the configuration and package database, and
   re-sync on changes.
-- `--clear`: clear the active table and **pause** daemon management. The
-  pause is persisted (`fgp-sync.paused`), survives daemon restarts and
-  reboots, and prevents the daemon from re-applying rules. Use `--resume`
-  to leave this state. If a daemon is running the clear/pause request is
-  routed through it; otherwise the CLI performs the clear directly and
-  writes the pause marker.
+- `--clear` persists the pause marker (`fgp-sync.paused`) before clearing.
+  The marker survives daemon restarts and reboots. Failure to persist it
+  stops the command. If clearing fails, management stays paused and a
+  running daemon retries the clear. Use `--resume` to resume management.
 - `--resume`: clear the pause marker and resume management. A running
   daemon resets its cached state and applies the current configuration
   immediately; without a daemon the command applies once.
@@ -60,20 +60,23 @@ With no mode flag, `--once` is the default.
 
 ## Shared state files
 
-All state lives in `/data/adb/modules/fgetpriority/`:
+State files live in `/data/adb/modules/fgetpriority-next/`.
 
 | File | Purpose |
 |---|---|
-| `fgp-sync.lock` | `flock` single-instance lock |
+| `fgp-sync.lock` | Exclusive lock shared by the daemon and direct CLI writers |
 | `fgp-sync.pid` | daemon pid written while running |
 | `fgp-sync.paused` | persistent manual-clear / pause marker |
-| `fgp-sync.request` | CLI → daemon control request (clear / resume / once) |
-| `fgp-sync.result` | daemon → CLI single reply, matched by request id |
+| `fgp-sync.request.<id>` | One request per CLI invocation (clear / resume / once) |
+| `fgp-sync.result.<id>` | Reply for the matching request |
 | `fgp-sync.status` | last sync action/message/config summary for `--status` |
 
-The daemon is the single writer while running: `--once`, `--clear` and
-`--resume` are routed through the request/result files and a `SIGUSR1`
-wakeup. When no daemon is running, the CLI may write the kernel directly.
+The daemon holds the lock for its lifetime. Clients send requests to the
+running daemon through the request files and a `SIGUSR1` wakeup. If a
+direct writer owns the lock or the daemon is starting, contenders wait up
+to 10 seconds for the lock or the daemon PID. A direct CLI holds the lock
+while checking pause, resolving inputs, updating markers and submitting
+both tables. Read-only commands do not need the lock.
 
 ## Configuration states
 
@@ -92,7 +95,14 @@ The configuration is classified before touching the package database:
   boolean/list fields, `templates`, `ignoredPackagesForPresets`) must have
   the expected JSON types or the configuration is rejected as malformed.
 
-A failed clear or submission retries after 2 s. Event-driven observations of
+Reading configuration has no kernel side effects. After confirmation, the
+daemon commits any policy change before publishing the corresponding names.
+A confirmed clear also clears the optional name table. A name-only change
+can be submitted without rewriting the policy. The two operations are
+separate. A name write failure is logged and leaves the name cache unknown
+for the next sync. Older kernels can omit name table support.
+
+A failed policy clear or submission retries after 2 s. Event-driven observations of
 the same invalid episode are latched and do not re-clear until a valid
 configuration returns; the 30 s reconciliation still re-applies the desired
 empty table to override external writers.
@@ -103,7 +113,7 @@ empty table to override external writers.
   does not resolve/apply configuration. A running pause still retries the
   empty-table clear until it succeeds. Exiting and restarting the daemon
   keeps the paused state; only `--resume` leaves it.
-- **Non-blocking inotify**: the event loop uses `poll` with a timeout and
+- **Non-blocking inotify** uses `ppoll` with a timeout and
   never issues blocking reads; the read loop also checks the deadline during
   event storms. Unrelated files are filtered out; atomic replacement,
   directory replacement and queue overflow trigger a fresh watch. Watch
@@ -115,11 +125,13 @@ empty table to override external writers.
   the unique pair count exceeds the kernel limit (`262144` pairs). Package
   manager commands run without helper threads, use a 5 s hard timeout, cap
   captured output, and require a successful exit code plus valid parsed
-  output before their data is accepted.
-- **Low idle wakeups**: in production the event loop waits on `poll` until
-  the next event, signal or 30 s check; signals (`SIGTERM`/`SIGUSR1`) wake it
-  immediately, so there is no timer-driven 500 ms/100 ms polling while idle
-  or paused. The parsed package database is cached while `packages.list` is
+  output before their data is accepted. After stdout closes, the first
+  exit check delay is 2 ms and doubles up to 50 ms within the same deadline.
+- **Low idle wakeups** come from waiting for an event, signal or the 30 s
+  check. The single-threaded daemon blocks `SIGUSR1` during work. The next
+  `ppoll` atomically unblocks it so a request arriving during confirmation
+  wakes the loop even if no files change. This also works while paused or
+  without inotify. The parsed package database is cached while `packages.list` is
   unchanged, so configuration-only changes no longer rerun the
   PackageManager command; the cache is invalidated when `packages.list`
   changes or loading fails.
@@ -146,6 +158,10 @@ empty table to override external writers.
 ```sh
 cargo test --locked --offline
 ```
+
+The unit test executable excludes the live Netlink transport. Daemon tests
+inject policy, name and query callbacks. Accidental calls to production
+transport functions fail the test without opening a socket.
 
 Linux/Android builds also run inotify, descriptor-leak and memory-growth
 tests. The full daemon loop test requires an Android device/emulator with a

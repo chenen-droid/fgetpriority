@@ -104,56 +104,37 @@ fn print_dump(resolved: &Resolved) {
     }
 }
 
-fn push_names_best_effort(names: &[netlink::NameEntry]) {
-    if let Err(e) = netlink::push_names(names) {
-        if e.kind() != std::io::ErrorKind::Unsupported {
-            eprintln!("fgp-sync: name table sync failed: {e}");
-        }
-    }
+fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Result<()> {
+    netlink::push_policy(pairs)?;
+    netlink::submit_names(names, netlink::push_names);
+    Ok(())
 }
 
-fn run_once_direct(dump: bool) -> ExitCode {
-    if dump {
-        return match sync::resolve(&roots()) {
-            Ok(resolved) => {
-                print_dump(&resolved);
-                ExitCode::SUCCESS
-            }
-            Err(ResolveError::Config(message)) | Err(ResolveError::Other(message)) => {
-                eprintln!("fgp-sync: {message}");
-                ExitCode::FAILURE
-            }
-        };
-    }
+fn run_once_direct() -> ExitCode {
     let roots = roots();
     let result = confirm_once(sync::resolve(&roots), CONFIRM, || sync::resolve(&roots));
     match result {
-        Ok(resolved) => {
-            push_names_best_effort(&resolved.names);
-            match netlink::push_policy(&resolved.pairs) {
-                Ok(()) => {
-                    if resolved.is_empty_scope() {
-                        eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
-                    } else {
-                        eprintln!(
-                            "fgp-sync: {} pair(s) from {} app config(s): applied",
-                            resolved.pairs.len(),
-                            resolved.apps
-                        );
-                    }
-                    ExitCode::SUCCESS
+        Ok(resolved) => match submit(&resolved.pairs, &resolved.names) {
+            Ok(()) => {
+                if resolved.is_empty_scope() {
+                    eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
+                } else {
+                    eprintln!(
+                        "fgp-sync: {} pair(s) from {} app config(s): applied",
+                        resolved.pairs.len(),
+                        resolved.apps
+                    );
                 }
-                Err(e) => {
-                    eprintln!("fgp-sync: {e}");
-                    ExitCode::FAILURE
-                }
+                ExitCode::SUCCESS
             }
-        }
+            Err(e) => {
+                eprintln!("fgp-sync: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(ResolveError::Config(message)) => {
             eprintln!("fgp-sync: {message}");
-            // Revoke any stale table instead of leaving old rules active.
-            push_names_best_effort(&[]);
-            match netlink::push_policy(&[]) {
+            match submit(&[], &[]) {
                 Ok(()) => {
                     eprintln!("fgp-sync: stale policy cleared");
                     ExitCode::SUCCESS
@@ -171,84 +152,64 @@ fn run_once_direct(dump: bool) -> ExitCode {
     }
 }
 
-fn command_once(paths: &Paths) -> ExitCode {
-    // The pause marker is persistent and authoritative even when no daemon is
-    // running; --once must never bypass it with a direct kernel write.
-    if paths.is_paused() {
-        eprintln!("fgp-sync: management is paused (use --resume to resume)");
-        return ExitCode::FAILURE;
-    }
-    if control::daemon_pid(paths).is_some() {
-        match control::send_request(paths, RequestCommand::Once) {
-            Ok(message) => {
-                if message.is_empty() {
-                    eprintln!("fgp-sync: daemon sync complete");
-                } else {
+fn command_write(paths: &Paths, command: RequestCommand) -> ExitCode {
+    // Hold the same lock as the daemon through resolution, marker changes
+    // and both submissions. Check pause only after winning the lock.
+    let _lock = match control::writer(paths) {
+        Ok(control::Writer::Direct(file)) => file,
+        Ok(control::Writer::Daemon(pid)) => {
+            return match control::send_request(paths, pid, command) {
+                Ok(message) => {
                     eprintln!("fgp-sync: daemon: {message}");
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("fgp-sync: {message}");
-                ExitCode::FAILURE
-            }
+                Err(message) => {
+                    eprintln!("fgp-sync: {message}");
+                    ExitCode::FAILURE
+                }
+            };
         }
-    } else {
-        run_once_direct(false)
-    }
-}
-
-fn command_clear(paths: &Paths) -> ExitCode {
-    if control::daemon_pid(paths).is_some() {
-        return match control::send_request(paths, RequestCommand::Clear) {
-            Ok(message) => {
-                eprintln!("fgp-sync: {message}");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("fgp-sync: {message}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    push_names_best_effort(&[]);
-    let push = netlink::push_policy(&[]);
-    let paused = paths.set_paused();
-    match (push, paused) {
-        (Ok(()), Ok(())) => {
-            eprintln!("fgp-sync: policy cleared; management paused (use --resume to resume)");
-            ExitCode::SUCCESS
+        Err(e) => {
+            eprintln!(
+                "fgp-sync: cannot acquire lock {}: {e}",
+                paths.lock().display()
+            );
+            return ExitCode::FAILURE;
         }
-        (Err(e), _) => {
-            eprintln!("fgp-sync: clearing failed: {e}");
+    };
+    match command {
+        RequestCommand::Once if paths.is_paused() => {
+            eprintln!("fgp-sync: management is paused (use --resume to resume)");
             ExitCode::FAILURE
         }
-        (Ok(()), Err(e)) => {
-            eprintln!("fgp-sync: policy cleared, but cannot persist paused state: {e}");
-            ExitCode::FAILURE
+        RequestCommand::Once => run_once_direct(),
+        RequestCommand::Resume => {
+            if let Err(e) = paths.clear_paused() {
+                eprintln!("fgp-sync: cannot clear paused state: {e}");
+                return ExitCode::FAILURE;
+            }
+            eprintln!("fgp-sync: management resumed (daemon not running; applying once)");
+            run_once_direct()
+        }
+        RequestCommand::Clear => {
+            if let Err(e) = paths.set_paused() {
+                eprintln!("fgp-sync: cannot persist paused state: {e}");
+                return ExitCode::FAILURE;
+            }
+            match submit(&[], &[]) {
+                Ok(()) => {
+                    eprintln!(
+                        "fgp-sync: policy cleared; management paused (use --resume to resume)"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("fgp-sync: management paused, but clearing failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
-}
-
-fn command_resume(paths: &Paths) -> ExitCode {
-    if control::daemon_pid(paths).is_some() {
-        return match control::send_request(paths, RequestCommand::Resume) {
-            Ok(message) => {
-                eprintln!("fgp-sync: daemon: {message}");
-                ExitCode::SUCCESS
-            }
-            Err(message) => {
-                eprintln!("fgp-sync: {message}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if let Err(e) = paths.clear_paused() {
-        eprintln!("fgp-sync: cannot clear paused state: {e}");
-        return ExitCode::FAILURE;
-    }
-    eprintln!("fgp-sync: management resumed (daemon not running; applying once)");
-    run_once_direct(false)
 }
 
 fn print_status(paths: &Paths) {
@@ -329,14 +290,23 @@ fn main() -> ExitCode {
     };
     let paths = Paths::default_module();
     match command {
-        Command::Clear => command_clear(&paths),
-        Command::Resume => command_resume(&paths),
+        Command::Clear => command_write(&paths, RequestCommand::Clear),
+        Command::Resume => command_write(&paths, RequestCommand::Resume),
         Command::Status => {
             print_status(&paths);
             ExitCode::SUCCESS
         }
-        Command::Once => command_once(&paths),
-        Command::Dump => run_once_direct(true),
+        Command::Once => command_write(&paths, RequestCommand::Once),
+        Command::Dump => match sync::resolve(&roots()) {
+            Ok(resolved) => {
+                print_dump(&resolved);
+                ExitCode::SUCCESS
+            }
+            Err(ResolveError::Config(message)) | Err(ResolveError::Other(message)) => {
+                eprintln!("fgp-sync: {message}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Daemon => {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {

@@ -1,13 +1,48 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CLI-side helpers for talking to the running daemon.
+//! Serialize daemon and direct CLI writers and route requests to the lock owner.
 use crate::state::{self, Paths, RequestCommand};
-use std::fs;
-#[cfg(unix)]
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// An open, exclusively locked file grants direct write access. A busy lock
+/// with no published PID is also normal while a CLI writes or a daemon starts.
+pub enum Writer {
+    Direct(File),
+    Daemon(u32),
+}
+
+pub fn writer(paths: &Paths) -> io::Result<Writer> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(paths.lock())?;
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Writer::Direct(file)),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if let Some(pid) = daemon_pid(paths) {
+            return Ok(Writer::Daemon(pid));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "writer lock busy"));
+        }
+        thread::sleep(POLL_INTERVAL.min(remaining));
+    }
+}
 
 fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
@@ -28,7 +63,7 @@ fn process_alive(pid: u32) -> bool {
 pub fn daemon_pid(paths: &Paths) -> Option<u32> {
     let text = fs::read_to_string(paths.pid()).ok()?;
     let pid: u32 = text.trim().parse().ok()?;
-    if pid == 0 || !process_alive(pid) {
+    if pid == 0 || pid == std::process::id() || !process_alive(pid) {
         return None;
     }
     #[cfg(target_os = "android")]
@@ -53,8 +88,7 @@ fn unique_id() -> String {
 /// Send a control request to the running daemon and wait for its reply.
 /// Each request uses its own files so concurrent CLI calls cannot overwrite
 /// or consume each other's requests and replies.
-pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, String> {
-    let pid = daemon_pid(paths).ok_or_else(|| "daemon is not running".to_string())?;
+pub fn send_request(paths: &Paths, pid: u32, command: RequestCommand) -> Result<String, String> {
     let id = unique_id();
     let request_path = paths.request_for(&id);
     let result_path = paths.result_for(&id);
@@ -69,10 +103,8 @@ pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, St
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) };
         if rc != 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                let _ = fs::remove_file(&request_path);
-                return Err("daemon exited before handling the request".to_string());
-            }
+            let _ = fs::remove_file(&request_path);
+            return Err(format!("cannot wake daemon: {err}"));
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -96,6 +128,6 @@ pub fn send_request(paths: &Paths, command: RequestCommand) -> Result<String, St
             let _ = fs::remove_file(&result_path);
             return Err("timed out waiting for daemon reply".to_string());
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(POLL_INTERVAL);
     }
 }

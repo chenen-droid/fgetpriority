@@ -1042,8 +1042,55 @@ fn once_refuses_when_paused_without_daemon() {
     paths.set_paused().unwrap();
     // No daemon is running and no kernel access is needed: the persistent
     // pause marker alone must reject --once before any direct apply path.
-    assert_eq!(command_once(&paths), ExitCode::FAILURE);
+    assert_eq!(
+        command_write(&paths, RequestCommand::Once),
+        ExitCode::FAILURE
+    );
     assert!(paths.pending_requests().is_empty());
+}
+
+#[test]
+fn direct_writer_waits_and_rechecks_pause_under_lock() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let dir = Fixture::new("writer-lock");
+    let paths = Paths::new(&dir.0);
+    let control::Writer::Direct(lock) = control::writer(&paths).unwrap() else {
+        panic!("unexpected daemon");
+    };
+    let other = paths.clone();
+    let (ready, started) = channel();
+    let (done, exit) = channel();
+    let worker = thread::spawn(move || {
+        ready.send(()).unwrap();
+        done.send(command_write(&other, RequestCommand::Once))
+            .unwrap();
+    });
+    started.recv().unwrap();
+    assert_eq!(
+        exit.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    paths.set_paused().unwrap();
+    drop(lock);
+    assert_eq!(
+        exit.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ExitCode::FAILURE
+    );
+    worker.join().unwrap();
+    assert!(paths.pending_requests().is_empty());
+}
+
+#[test]
+fn lock_open_failure_never_falls_through_to_direct_writes() {
+    let dir = Fixture::new("no-lock");
+    let paths = Paths::new(&dir.0);
+    fs::create_dir(paths.lock()).unwrap();
+    assert_eq!(
+        command_write(&paths, RequestCommand::Clear),
+        ExitCode::FAILURE
+    );
+    assert!(!paths.is_paused());
 }
 
 #[test]

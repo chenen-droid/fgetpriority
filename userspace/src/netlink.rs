@@ -14,7 +14,6 @@ const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
 const FGP_ATTR_BLOB: u16 = 1;
 const FGP_ATTR_STATE: u16 = 2;
-#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 const FGP_CMD_RESET: u8 = 1;
 const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
@@ -277,7 +276,23 @@ fn chunk_blob(offset: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Name tables are optional on older kernels. Only cache a successful
+/// submission or a known unsupported operation. Other errors can be retried.
+pub fn submit_names(
+    names: &[NameEntry],
+    write: impl FnOnce(&[NameEntry]) -> std::io::Result<()>,
+) -> bool {
+    match write(names) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => true,
+        Err(e) => {
+            eprintln!("fgp-sync: name table sync failed: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
 mod socket {
     use super::*;
     use std::io;
@@ -498,10 +513,26 @@ mod socket {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// Tests must inject all transport operations. Never open the device's
+// netlink socket, even if the test executable happens to run as root.
+#[cfg(test)]
+mod socket {
+    use super::*;
+    pub fn push_names(_: &[NameEntry]) -> std::io::Result<()> {
+        panic!("test reached live push_names")
+    }
+    pub fn push_policy(_: &[Pair]) -> std::io::Result<()> {
+        panic!("test reached live push_policy")
+    }
+    pub fn query_state() -> std::io::Result<PolicyState> {
+        panic!("test reached live query_state")
+    }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
 pub use socket::{push_names, push_policy, query_state};
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -509,7 +540,7 @@ pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -517,7 +548,7 @@ pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn query_state() -> std::io::Result<PolicyState> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -571,6 +602,14 @@ mod tests {
 
     #[test]
     fn command_layout_carries_blob_and_alignment() {
+        let reset = encode_command(0x42, FGP_CMD_RESET, Some(&reset_blob(0)), 97);
+        let clear_names = encode_command(0x42, FGP_CMD_SET_NAMES, Some(&[]), 98);
+        assert_eq!(get_u16(&reset, 20), 8);
+        assert_eq!(get_u32(&reset, 24), 0);
+        assert_eq!(get_u16(&clear_names, 20), 4);
+        assert_eq!(get_u16(&clear_names, 22), FGP_ATTR_BLOB);
+        assert_eq!(clear_names.len(), 24);
+
         let blob = [1u8, 2, 3, 4, 5];
         let buf = encode_command(0x42, FGP_CMD_CHUNK, Some(&blob), 99);
         assert_eq!(get_u16(&buf, 4), 0x42);

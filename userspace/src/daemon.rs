@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #![cfg(any(target_os = "linux", target_os = "android"))]
 use crate::config;
+use crate::control::{self, Writer};
 use crate::guard::{Action, Guard, Observation, CONFIRM};
-use crate::netlink::{self, PolicyState};
+use crate::netlink::{self, NameEntry, PolicyState};
 use crate::packages::{self, PackageDb};
+use crate::policy::Pair;
 use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
 
 const PERIODIC: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(2);
@@ -28,16 +31,47 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 extern "C" fn on_wake(_: libc::c_int) {}
 
-fn install_signals() {
+/// The daemon is single threaded. Keep SIGUSR1 pending during work and
+/// release it only inside ppoll. One signal can cover many request files.
+struct WakeMask {
+    previous: libc::sigset_t,
+    waiting: libc::sigset_t,
+}
+
+impl Drop for WakeMask {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous, std::ptr::null_mut());
+        }
+    }
+}
+
+fn install_signals() -> io::Result<WakeMask> {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_signal as *const () as usize;
         sa.sa_flags = 0;
         libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        if libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut()) != 0
+            || libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         sa.sa_sigaction = on_wake as *const () as usize;
-        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+        if libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut blocked = std::mem::zeroed();
+        libc::sigemptyset(&mut blocked);
+        libc::sigaddset(&mut blocked, libc::SIGUSR1);
+        let mut previous = std::mem::zeroed();
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous);
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        let mut waiting = previous;
+        libc::sigdelset(&mut waiting, libc::SIGUSR1);
+        Ok(WakeMask { previous, waiting })
     }
 }
 
@@ -56,8 +90,7 @@ impl Default for Timings {
             periodic: PERIODIC,
             retry: RETRY,
             debounce: DEBOUNCE,
-            // Production waits are interrupted by signals, so allow the full
-            // periodic interval without timer-driven idle wakeups.
+            // Production ppoll waits for queued signals or inotify.
             wait_slice: PERIODIC,
             confirm: CONFIRM,
         }
@@ -75,6 +108,12 @@ fn test_timings(periodic: Duration) -> Timings {
     }
 }
 
+struct Backend<'a> {
+    apply: &'a dyn Fn(&[Pair]) -> io::Result<()>,
+    names: &'a dyn Fn(&[NameEntry]) -> io::Result<()>,
+    query: &'a dyn Fn() -> io::Result<PolicyState>,
+}
+
 #[cfg(test)]
 pub(crate) fn run_loop_for_test(
     roots: &[PathBuf],
@@ -85,15 +124,14 @@ pub(crate) fn run_loop_for_test(
     run_loop(
         roots,
         paths,
-        apply,
-        || {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no kernel state query",
-            ))
+        Backend {
+            apply: &apply,
+            names: &|_| Ok(()),
+            query: &|| Err(io::ErrorKind::Unsupported.into()),
         },
         stop,
         test_timings(PERIODIC),
+        None,
     )
 }
 
@@ -106,11 +144,22 @@ pub(crate) fn run_loop_for_test_with_query(
     query: impl Fn() -> io::Result<PolicyState>,
     periodic: Duration,
 ) -> io::Result<()> {
-    run_loop(roots, paths, apply, query, stop, test_timings(periodic))
+    run_loop(
+        roots,
+        paths,
+        Backend {
+            apply: &apply,
+            names: &|_| Ok(()),
+            query: &query,
+        },
+        stop,
+        test_timings(periodic),
+        None,
+    )
 }
 
 fn record_kernel_state(
-    query: &impl Fn() -> io::Result<PolicyState>,
+    query: &dyn Fn() -> io::Result<PolicyState>,
     supported: &mut bool,
     observed: &mut Option<PolicyState>,
 ) {
@@ -127,38 +176,6 @@ fn record_kernel_state(
             }
             *observed = None;
         }
-    }
-}
-
-enum LockState {
-    Held(File),
-    Busy,
-    Unavailable(io::Error),
-}
-
-fn acquire_lock(path: &Path) -> LockState {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .mode(0o600);
-    match options.open(path) {
-        Ok(file) => {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                LockState::Held(file)
-            } else {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    LockState::Busy
-                } else {
-                    LockState::Unavailable(e)
-                }
-            }
-        }
-        Err(e) => LockState::Unavailable(e),
     }
 }
 
@@ -214,25 +231,37 @@ struct Info {
     apps: usize,
     pairs: usize,
     config_path: String,
+    names: Vec<NameEntry>,
+}
+
+struct SyncOutcome {
+    action: Action,
+    info: Option<Info>,
+    issue: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct PackageCache {
     stamp: Option<config::FileStamp>,
     db: Option<PackageDb>,
-    names_sent: Option<Vec<netlink::NameEntry>>,
 }
 
-fn sync_names(cache: &mut PackageCache, names: &[netlink::NameEntry]) {
-    if cache.names_sent.as_deref() == Some(names) {
-        return;
-    }
-    match netlink::push_names(names) {
-        Ok(()) => cache.names_sent = Some(names.to_vec()),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            cache.names_sent = Some(names.to_vec());
+#[derive(Default)]
+struct NameTable {
+    sent: Option<Vec<NameEntry>>,
+}
+
+impl NameTable {
+    fn sync(&mut self, backend: &Backend<'_>, names: &[NameEntry]) {
+        if self.sent.as_deref() != Some(names) {
+            self.sent = netlink::submit_names(names, backend.names).then(|| names.to_vec());
         }
-        Err(e) => eprintln!("fgp-sync: package name table sync failed: {e}"),
+    }
+
+    fn clear_tables(&mut self, backend: &Backend<'_>) -> io::Result<()> {
+        (backend.apply)(&[])?;
+        self.sync(backend, &[]);
+        Ok(())
     }
 }
 
@@ -270,30 +299,28 @@ impl PackageCache {
 }
 
 fn observe(
-    roots: &[PathBuf],
-    cache: &mut PackageCache,
+    result: Result<sync::Resolved, ResolveError>,
     info: &mut Option<Info>,
     issue: &mut Option<String>,
 ) -> Observation {
-    match sync::resolve_with(roots, || cache.load()) {
+    // Only the final observation may publish metadata. In particular, a
+    // transient empty file must not affect either table during confirmation.
+    *info = None;
+    match result {
         Ok(resolved) => {
-            sync_names(cache, &resolved.names);
             let path = resolved.config_path.display().to_string();
-            if resolved.is_empty_scope() {
-                *info = Some(Info {
-                    apps: 0,
-                    pairs: 0,
-                    config_path: path.clone(),
-                });
+            let empty = resolved.is_empty_scope();
+            *info = Some(Info {
+                apps: resolved.apps,
+                pairs: resolved.pairs.len(),
+                config_path: path.clone(),
+                names: resolved.names,
+            });
+            if empty {
                 let message = format!("configuration has no scoped apps ({path})");
                 *issue = Some(message.clone());
                 Observation::Empty(message)
             } else {
-                *info = Some(Info {
-                    apps: resolved.apps,
-                    pairs: resolved.pairs.len(),
-                    config_path: path,
-                });
                 *issue = None;
                 Observation::Rules(resolved.pairs)
             }
@@ -309,33 +336,47 @@ fn observe(
     }
 }
 
+fn sync_confirmed(
+    guard: &mut Guard,
+    names: &mut NameTable,
+    backend: &Backend<'_>,
+    confirm: Duration,
+    mut resolve: impl FnMut() -> Result<sync::Resolved, ResolveError>,
+) -> io::Result<SyncOutcome> {
+    let mut info = None;
+    let mut issue = None;
+    let action = guard.process(
+        || observe(resolve(), &mut info, &mut issue),
+        backend.apply,
+        confirm,
+    )?;
+    // Name-only changes also matter when the pairs are unchanged.
+    names.sync(backend, info.as_ref().map_or(&[], |i| i.names.as_slice()));
+    Ok(SyncOutcome {
+        action,
+        info,
+        issue,
+    })
+}
+
 fn make_watcher(roots: &[PathBuf]) -> io::Result<Watcher> {
     let dirs = config::list_app_dirs(roots);
     Watcher::new(&dirs)
 }
 
-/// Sleep until `duration` elapses or a signal arrives (poll with no fds is
-/// interrupted by signals because handlers are installed without SA_RESTART).
-fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
-    let deadline = Instant::now() + duration;
-    while !stop.load(Ordering::SeqCst) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let rc = unsafe { libc::poll(std::ptr::null_mut(), 0, ms) };
-        if rc < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                return;
+fn sleep_interruptible(
+    stop: &AtomicBool,
+    duration: Duration,
+    mask: Option<&libc::sigset_t>,
+) -> io::Result<()> {
+    if !stop.load(Ordering::SeqCst) {
+        if let Err(e) = Watcher::wait_for(None, duration, mask) {
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
             }
-            break;
-        }
-        if rc == 0 {
-            break;
         }
     }
+    Ok(())
 }
 
 /// Remove all control files left over from a previous daemon instance.
@@ -421,36 +462,42 @@ pub fn run(roots: &[PathBuf], paths: &Paths) -> ExitCode {
 }
 
 fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
-    let lock_path = paths.lock();
-    let _lock = match acquire_lock(&lock_path) {
-        LockState::Busy => return Ok(()),
-        LockState::Held(file) => file,
-        LockState::Unavailable(e) => {
+    let _lock = match control::writer(paths) {
+        Ok(Writer::Daemon(_)) => return Ok(()),
+        Ok(Writer::Direct(file)) => file,
+        Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot acquire lock {}: {e}", lock_path.display()),
-            ));
+                format!("cannot acquire lock {}: {e}", paths.lock().display()),
+            ))
         }
     };
-    install_signals();
+    let signals = install_signals()?;
     run_loop(
         roots,
         paths,
-        netlink::push_policy,
-        netlink::query_state,
+        Backend {
+            apply: &netlink::push_policy,
+            names: &netlink::push_names,
+            query: &netlink::query_state,
+        },
         &STOP,
         Timings::default(),
+        Some(&signals.waiting),
     )
 }
 
 fn run_loop(
     roots: &[PathBuf],
     paths: &Paths,
-    apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
-    query: impl Fn() -> io::Result<PolicyState>,
+    backend: Backend<'_>,
     stop: &AtomicBool,
     timings: Timings,
+    wait_mask: Option<&libc::sigset_t>,
 ) -> io::Result<()> {
+    let apply = backend.apply;
+    let query = backend.query;
+    let mut names = NameTable::default();
     purge_control_files(paths);
     let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
@@ -496,15 +543,11 @@ fn run_loop(
                             for id in reply_after_sync.drain(..) {
                                 write_reply(paths, &id, false, "superseded by clear request");
                             }
-                            match apply(&[]) {
+                            match names.clear_tables(&backend) {
                                 Ok(()) => {
                                     paused_cleared = true;
                                     message = "policy cleared; management paused".to_string();
-                                    record_kernel_state(
-                                        &query,
-                                        &mut query_supported,
-                                        &mut observed,
-                                    );
+                                    record_kernel_state(query, &mut query_supported, &mut observed);
                                     set_status(paths, &mut status, "paused", &message, true);
                                 }
                                 Err(e) => {
@@ -574,11 +617,11 @@ fn run_loop(
         if paused {
             if Instant::now() >= next_check {
                 if !paused_cleared {
-                    match apply(&[]) {
+                    match names.clear_tables(&backend) {
                         Ok(()) => {
                             paused_cleared = true;
                             failed = false;
-                            record_kernel_state(&query, &mut query_supported, &mut observed);
+                            record_kernel_state(query, &mut query_supported, &mut observed);
                             next_check = Instant::now() + timings.periodic;
                             set_status(
                                 paths,
@@ -601,10 +644,10 @@ fn run_loop(
                     match query() {
                         Ok(state) => {
                             if state.count != 0 {
-                                match apply(&[]) {
+                                match names.clear_tables(&backend) {
                                     Ok(()) => {
                                         record_kernel_state(
-                                            &query,
+                                            query,
                                             &mut query_supported,
                                             &mut observed,
                                         );
@@ -645,7 +688,7 @@ fn run_loop(
                 }
             }
             let remaining = next_check.saturating_duration_since(Instant::now());
-            sleep_interruptible(stop, remaining.min(timings.wait_slice));
+            sleep_interruptible(stop, remaining.min(timings.wait_slice), wait_mask)?;
             continue;
         }
 
@@ -672,15 +715,15 @@ fn run_loop(
             // Even without an inotify fd, run the configuration check so stale
             // policies can still be cleared and periodic stamp checks work.
             let stamp = current_stamp(roots);
-            let mut info: Option<Info> = None;
-            let mut issue: Option<String> = None;
-            let result = guard.process(
-                || observe(roots, &mut package_cache, &mut info, &mut issue),
-                |pairs| apply(pairs),
-                timings.confirm,
-            );
+            let result = sync_confirmed(&mut guard, &mut names, &backend, timings.confirm, || {
+                sync::resolve_with(roots, || package_cache.load())
+            });
             match result {
-                Ok(action) => {
+                Ok(SyncOutcome {
+                    action,
+                    info,
+                    issue,
+                }) => {
                     last_stamp = Some(stamp);
                     failed = false;
                     pending_sync = false;
@@ -720,7 +763,7 @@ fn run_loop(
                         ),
                     };
                     if mutated {
-                        record_kernel_state(&query, &mut query_supported, &mut observed);
+                        record_kernel_state(query, &mut query_supported, &mut observed);
                     }
                     set_status(paths, &mut status, name, &message, false);
                     for id in reply_after_sync.drain(..) {
@@ -763,13 +806,9 @@ fn run_loop(
                             failed = false;
                             next_check = Instant::now() + timings.periodic;
                         } else {
-                            match guard.reconcile(|pairs| apply(pairs)) {
+                            match guard.reconcile(apply) {
                                 Ok(_) => {
-                                    record_kernel_state(
-                                        &query,
-                                        &mut query_supported,
-                                        &mut observed,
-                                    );
+                                    record_kernel_state(query, &mut query_supported, &mut observed);
                                     failed = false;
                                     next_check = Instant::now() + timings.periodic;
                                 }
@@ -797,7 +836,7 @@ fn run_loop(
                 }
             }
             if !handled {
-                match guard.reconcile(|pairs| apply(pairs)) {
+                match guard.reconcile(apply) {
                     Ok(_) => {
                         failed = false;
                         next_check = Instant::now() + timings.periodic;
@@ -814,31 +853,27 @@ fn run_loop(
             }
         }
 
-        if let Some(w) = watcher.as_ref() {
-            let remaining = next_check.saturating_duration_since(Instant::now());
-            let timeout = remaining.min(timings.wait_slice);
-            match w.wait(timeout) {
-                Ok(Wake::Changed) => {
-                    sleep_interruptible(stop, timings.debounce);
-                    watcher = None;
-                    pending_sync = true;
-                    failed = false;
-                }
-                Ok(Wake::Reattach) => {
-                    watcher = None;
-                    pending_sync = true;
-                }
-                Ok(Wake::Timeout) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    eprintln!("fgp-sync: watch error: {e}");
-                    watcher = None;
-                    pending_sync = true;
-                }
+        let remaining = next_check.saturating_duration_since(Instant::now());
+        let timeout = remaining.min(timings.wait_slice);
+        match Watcher::wait_for(watcher.as_ref(), timeout, wait_mask) {
+            Ok(Wake::Changed) => {
+                sleep_interruptible(stop, timings.debounce, wait_mask)?;
+                watcher = None;
+                pending_sync = true;
+                failed = false;
             }
-        } else {
-            let remaining = next_check.saturating_duration_since(Instant::now());
-            sleep_interruptible(stop, remaining.min(timings.wait_slice));
+            Ok(Wake::Reattach) => {
+                watcher = None;
+                pending_sync = true;
+            }
+            Ok(Wake::Timeout) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if watcher.is_none() => return Err(e),
+            Err(e) => {
+                eprintln!("fgp-sync: watch error: {e}");
+                watcher = None;
+                pending_sync = true;
+            }
         }
     }
     Ok(())
