@@ -8,6 +8,12 @@ on:
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      release:
+        description: 'Publish a GitHub Release for this build (master only)'
+        required: false
+        default: false
+        type: boolean
 
   pull_request:
 
@@ -128,8 +134,11 @@ jobs:
             EOF
             cat module/update.json
 
+      # Releases are manual-only: push/PR runs build and upload artifacts but
+      # never publish. Dispatch this workflow from master with release=true
+      # (or run: gh workflow run build.yaml -f release=true) to publish.
       - name: Upload to GitHub releases
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true' && github.ref == 'refs/heads/master'
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
