@@ -227,6 +227,6 @@ void fgp_tag_prime(void)
 		}
 	}
 	rcu_read_unlock();
-	pr_info("fgetpriority: primed %u task(s) with birth tags\n",
-		primed);
+	pr_debug("fgetpriority: primed %u task(s) with birth tags\n",
+		 primed);
 }

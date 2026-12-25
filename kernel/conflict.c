@@ -55,6 +55,23 @@ static int fgp_conflict_check_builtin(void)
 	return 0;
 }
 
+#ifdef MODULE
+/*
+ * Remove this module from the kernel's modules list after initialization.
+ * This hides it from /proc/modules, lsmod and module symbol enumeration in
+ * /proc/kallsyms. The module is already pinned with try_module_get(), so
+ * nothing needs to find it in the list to keep the hooks alive until reboot.
+ */
+void fgp_conflict_hide_self(void)
+{
+	if (!READ_ONCE(fgp_conflict_armed) || !fgp_module_mutex || !fgp_modules)
+		return;
+	mutex_lock(fgp_module_mutex);
+	list_del_init(&THIS_MODULE->list);
+	mutex_unlock(fgp_module_mutex);
+}
+#endif
+
 static int fgp_conflict_init(void)
 {
 	struct module *mod;

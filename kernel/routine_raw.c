@@ -82,7 +82,7 @@ KEEP_SYMBOL_NO_TAIL int gphook_commit_creds(struct cred *new)
 #define kernel_function_lookup(name) kallsyms_lookup_name(#name)
 #else
 #define kernel_function_lookup(name) ({ 						\
-	pr_info("kernel_function_lookup: %s addr: 0x%lx\n", #name, (uintptr_t)&name);	\
+	pr_debug("kernel_function_lookup: %s addr: 0x%lx\n", #name, (uintptr_t)&name);	\
 	(uintptr_t)&name; 								\
 })
 #endif
@@ -141,7 +141,7 @@ static int raw_restore_group(const char *const *names, unsigned int count,
 			continue;
 		ret = arm64_b_or_bl_patch(callsites[i], widths[i],
 					  hook_addr, orig_addr);
-		pr_info("%s: restore %s ret: %d\n", __func__, names[i], ret);
+		pr_debug("%s: restore %s ret: %d\n", __func__, names[i], ret);
 		if (ret && ret != -ENOENT) {
 			pr_err("%s: restore %s failed: %d\n", __func__,
 			       names[i], ret);
@@ -192,7 +192,7 @@ static int raw_patch_group(const char *const *names, unsigned int count,
 		*mask |= 1U << i;
 		ret = arm64_b_or_bl_patch(callsites[i], widths[i],
 					  orig_addr, hook_addr);
-		pr_info("%s: patch %s ret: %d\n", __func__, names[i], ret);
+		pr_debug("%s: patch %s ret: %d\n", __func__, names[i], ret);
 		if (ret) {
 			pr_err("%s: patch %s failed: %d, rolling back\n",
 			       __func__, names[i], ret);
@@ -247,7 +247,7 @@ static int raw_patch_self_call(uintptr_t hook_fn, uintptr_t real_fn)
 	if (!hook_sz)
 		return -ENOENT;
 	ret = arm64_b_or_bl_patch(hook_fn, hook_sz, hook_fn, real_fn);
-	pr_info("patch_hook: self-call ret: %d\n", ret);
+	pr_debug("patch_hook: self-call ret: %d\n", ret);
 	return ret;
 }
 
@@ -318,7 +318,7 @@ static __init int getpriority_hook_init(void)
 			return -ENOENT;
 		ret = arm64_b_or_bl_patch(hook_p, get_ksym_size(hook_p),
 					  gp_free_stub_p, symbol_addr2);
-		pr_info("patch_hook: gp_free_uid ret: %d \n", ret);
+		pr_debug("patch_hook: gp_free_uid ret: %d\n", ret);
 		if (ret)
 			return ret;
 	}
@@ -347,7 +347,7 @@ static __init int getpriority_hook_init(void)
 		fgp_tag_enable(false);
 	}
 
-	pr_info("%s: ok! \n", __func__);
+	pr_debug("%s: ok!\n", __func__);
 	return 0;
 }
 

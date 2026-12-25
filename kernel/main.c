@@ -136,7 +136,7 @@ static int bootstrap_kallsyms_lookup_name(uintptr_t ptr)
 	 */
 start_r:
 	if (iter >= max_iter) {
-		pr_info("%s: bootsrap fail! iter: %d range: 0x%lx ~ 0x%lx\n", __func__, iter, r_high, r_low);
+		pr_err("%s: bootsrap fail! iter: %d range: 0x%lx ~ 0x%lx\n", __func__, iter, r_high, r_low);
 		return -ERANGE;
 	}
 
@@ -174,7 +174,7 @@ found_candidate:;
 	if (!pl)
 		goto inc;
 
-	pr_info("candidate found: %s @ 0x%lx\n", buf, curr);
+	pr_debug("candidate found: %s @ 0x%lx\n", buf, curr);
 
 	unsigned long offset;
 	if (kstrtoul(pl + 1, 0, &offset))
@@ -188,7 +188,7 @@ found_candidate:;
 		goto inc;
 
 	curr = curr - offset;
-	pr_info("%s: %s found at 0x%lx iter: %d range: 0x%lx ~ 0x%lx\n", __func__, buf, curr, iter, r_high, r_low);
+	pr_debug("%s: %s found at 0x%lx iter: %d range: 0x%lx ~ 0x%lx\n", __func__, buf, curr, iter, r_high, r_low);
 	*(volatile uintptr_t *)&kallsyms_lookup_name_fn = curr;
 	smp_mb();
 	return 0;
@@ -215,13 +215,13 @@ static int bootstrap_module(void)
 	if (!strstarts(buf, ksym))
 		goto bootstrap;
 
-	pr_info("kallsyms_lookup_name: 0x%lx (via module_param)\n", kallsyms_lookup_name_fn);
+	pr_debug("kallsyms_lookup_name: 0x%lx (via module_param)\n", kallsyms_lookup_name_fn);
 	goto resolve;
 
 bootstrap:;
 	constexpr char sym[] = "sprint_symbol";
 	uintptr_t addr = (uintptr_t)&sprint_symbol;
-	pr_info("%s: %s @ 0x%lx \n", __func__, sym, addr);
+	pr_debug("%s: %s @ 0x%lx\n", __func__, sym, addr);
 	int err = bootstrap_kallsyms_lookup_name(addr);
 	if (err)
 		return err;
@@ -268,13 +268,13 @@ static size_t get_ksym_size(uintptr_t symbol_addr)
 	unsigned long symbolsize = 0;
 
 	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset)) {
-		pr_info("%s: failed to resolve symbol size for 0x%lx\n",
+		pr_warn("%s: failed to resolve symbol size for 0x%lx\n",
 			__func__, symbol_addr);
 		return 0;
 	}
 
 	if (!symbolsize) {
-		pr_info("%s: zero symbol size for 0x%lx (offset 0x%lx)\n",
+		pr_warn("%s: zero symbol size for 0x%lx (offset 0x%lx)\n",
 			__func__, symbol_addr, offset);
 		return 0;
 	}
@@ -305,12 +305,12 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "policy.c"
 #include "tag.c"
 #include "routine.h"
-#include "routine_kp.c"
 #include "routine_raw.c"
+#include "routine_kp.c"
 
 static int __init fgetpriority_init(void)
 {
-	pr_info("init: Hello World!\n");
+	pr_debug("init: Hello World!\n");
 
 #ifdef MODULE
 	int err = bootstrap_module();
@@ -329,18 +329,18 @@ static int __init fgetpriority_init(void)
 	}
 
 	ret = getpriority_hook_init();
-	pr_info("init: ret: %d\n", ret);
+	pr_debug("init: ret: %d\n", ret);
 	if (!ret) {
 		fgp_tag_prime();
 		goto done;
 	}
 
-	pr_info("init: raw branch patching fail! falling back to kprobes!\n");
+	pr_warn("init: raw branch patching fail! falling back to kprobes!\n");
 	ret = getpriority_kp_init();
 	if (!ret)
 		goto done;
 
-	pr_info("init: kp fallback failed! ret: %d\n", ret);
+	pr_err("init: kp fallback failed! ret: %d\n", ret);
 #ifdef MODULE
 	if (raw_hooks_residual()) {
 		pr_err("init: raw hooks still active, keeping module loaded\n");
@@ -363,8 +363,9 @@ done:;
 	 * a reboot.
 	 */
 	try_module_get(THIS_MODULE);
+	fgp_conflict_hide_self();
 #endif
-	pr_info("init: ok!\n");
+	pr_debug("init: ok!\n");
 	return ret;
 }
 
@@ -384,7 +385,7 @@ static void __exit fgetpriority_exit(void)
 	if (ret)
 		pr_err("%s: kobject_add failed: %d\n", __func__, ret);
 
-	pr_info("exit: Goodbye!\n");
+	pr_debug("exit: Goodbye!\n");
 	return;
 
 #else /* ! MODULE */

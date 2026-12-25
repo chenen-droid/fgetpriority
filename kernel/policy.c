@@ -279,7 +279,7 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 		synchronize_rcu();
 		kvfree(old);
 	}
-	pr_info("fgp policy applied: %u pair(s)\n", applied_count);
+	pr_debug("fgp policy applied: %u pair(s)\n", applied_count);
 	return 0;
 }
 
@@ -437,7 +437,7 @@ static int fgp_policy_init(void)
 	if (ret)
 		pr_err("fgp policy netlink init failed: %d\n", ret);
 	else
-		pr_info("fgp policy netlink ready (%s)\n",
+		pr_debug("fgp policy netlink ready (%s)\n",
 			FGP_GENL_FAMILY_NAME);
 	return ret;
 }
