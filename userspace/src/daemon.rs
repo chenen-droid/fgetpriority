@@ -9,6 +9,7 @@ use crate::policy::Pair;
 use crate::state::{self, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 mod tests;
 
 const PERIODIC: Duration = Duration::from_secs(30);
+const PERIODIC_MAX: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -78,6 +80,7 @@ fn install_signals() -> io::Result<WakeMask> {
 #[derive(Clone, Copy)]
 struct Timings {
     periodic: Duration,
+    periodic_max: Duration,
     retry: Duration,
     debounce: Duration,
     wait_slice: Duration,
@@ -88,19 +91,30 @@ impl Default for Timings {
     fn default() -> Self {
         Self {
             periodic: PERIODIC,
+            periodic_max: PERIODIC_MAX,
             retry: RETRY,
             debounce: DEBOUNCE,
-            // Production ppoll waits for queued signals or inotify.
-            wait_slice: PERIODIC,
+            // Production ppoll waits for queued signals or inotify; the
+            // periodic check itself may back off up to periodic_max.
+            wait_slice: PERIODIC_MAX,
             confirm: CONFIRM,
         }
     }
+}
+
+fn next_idle_period(current: Duration, base: Duration, max: Duration) -> Duration {
+    current
+        .checked_mul(2)
+        .unwrap_or(max)
+        .min(max)
+        .max(base)
 }
 
 #[cfg(test)]
 fn test_timings(periodic: Duration) -> Timings {
     Timings {
         periodic,
+        periodic_max: periodic,
         retry: Duration::from_millis(100),
         debounce: Duration::from_millis(40),
         wait_slice: Duration::from_millis(40),
@@ -361,7 +375,11 @@ fn sync_confirmed(
 
 fn make_watcher(roots: &[PathBuf]) -> io::Result<Watcher> {
     let dirs = config::list_app_dirs(roots);
-    Watcher::new(&dirs)
+    watcher_for(&dirs)
+}
+
+fn watcher_for(dirs: &[PathBuf]) -> io::Result<Watcher> {
+    Watcher::with_files(dirs, &[PathBuf::from(config::PACKAGES_LIST)])
 }
 
 fn sleep_interruptible(
@@ -473,13 +491,14 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
         }
     };
     let signals = install_signals()?;
+    let client = RefCell::new(netlink::Client::new());
     run_loop(
         roots,
         paths,
         Backend {
-            apply: &netlink::push_policy,
-            names: &netlink::push_names,
-            query: &netlink::query_state,
+            apply: &|pairs| client.borrow_mut().push_policy(pairs),
+            names: &|names| client.borrow_mut().push_names(names),
+            query: &|| client.borrow_mut().query_state(),
         },
         &STOP,
         Timings::default(),
@@ -509,6 +528,7 @@ fn run_loop(
     let mut pending_sync = !paused;
     let mut failed = false;
     let mut next_check = Instant::now();
+    let mut idle_period = timings.periodic;
     let mut reply_after_sync: Vec<String> = Vec::new();
     let mut query_supported = true;
     let mut observed: Option<PolicyState> = None;
@@ -523,7 +543,11 @@ fn run_loop(
 
     while !stop.load(Ordering::SeqCst) {
         cleanup_old_results(paths);
-        for request in take_requests(paths) {
+        let requests = take_requests(paths);
+        if !requests.is_empty() {
+            idle_period = timings.periodic;
+        }
+        for request in requests {
             match request.command {
                 RequestCommand::Clear => {
                     let mut ok = true;
@@ -622,7 +646,8 @@ fn run_loop(
                             paused_cleared = true;
                             failed = false;
                             record_kernel_state(query, &mut query_supported, &mut observed);
-                            next_check = Instant::now() + timings.periodic;
+                            idle_period = timings.periodic;
+                            next_check = Instant::now() + idle_period;
                             set_status(
                                 paths,
                                 &mut status,
@@ -634,6 +659,7 @@ fn run_loop(
                         Err(e) => {
                             failed = true;
                             observed = None;
+                            idle_period = timings.periodic;
                             next_check = Instant::now() + timings.retry;
                             let message = format!("clearing while paused failed: {e}");
                             eprintln!("fgp-sync: {message}");
@@ -651,7 +677,8 @@ fn run_loop(
                                             &mut query_supported,
                                             &mut observed,
                                         );
-                                        next_check = Instant::now() + timings.periodic;
+                                        idle_period = timings.periodic;
+                                        next_check = Instant::now() + idle_period;
                                         set_status(
                                             paths,
                                             &mut status,
@@ -662,6 +689,7 @@ fn run_loop(
                                     }
                                     Err(e) => {
                                         observed = None;
+                                        idle_period = timings.periodic;
                                         next_check = Instant::now() + timings.retry;
                                         let message = format!("clearing while paused failed: {e}");
                                         eprintln!("fgp-sync: {message}");
@@ -670,7 +698,12 @@ fn run_loop(
                                 }
                             } else {
                                 observed = Some(state);
-                                next_check = Instant::now() + timings.periodic;
+                                idle_period = next_idle_period(
+                                    idle_period,
+                                    timings.periodic,
+                                    timings.periodic_max,
+                                );
+                                next_check = Instant::now() + idle_period;
                             }
                         }
                         Err(e) => {
@@ -680,11 +713,34 @@ fn run_loop(
                                 eprintln!("fgp-sync: falling back to periodic policy rewrite");
                             }
                             observed = None;
-                            next_check = Instant::now() + timings.periodic;
+                            idle_period = timings.periodic;
+                            next_check = Instant::now() + idle_period;
                         }
                     }
                 } else {
-                    next_check = Instant::now() + timings.periodic;
+                    // Old kernel without GET_STATE: periodically rewrite the
+                    // empty table so external writers cannot leave one active
+                    // while management is paused.
+                    match names.clear_tables(&backend) {
+                        Ok(()) => {
+                            failed = false;
+                            idle_period = next_idle_period(
+                                idle_period,
+                                timings.periodic,
+                                timings.periodic_max,
+                            );
+                            next_check = Instant::now() + idle_period;
+                        }
+                        Err(e) => {
+                            failed = true;
+                            observed = None;
+                            idle_period = timings.periodic;
+                            next_check = Instant::now() + timings.retry;
+                            let message = format!("clearing while paused failed: {e}");
+                            eprintln!("fgp-sync: {message}");
+                            set_status(paths, &mut status, "error", &message, true);
+                        }
+                    }
                 }
             }
             let remaining = next_check.saturating_duration_since(Instant::now());
@@ -727,7 +783,8 @@ fn run_loop(
                     last_stamp = Some(stamp);
                     failed = false;
                     pending_sync = false;
-                    next_check = Instant::now() + timings.periodic;
+                    idle_period = timings.periodic;
+                    next_check = Instant::now() + idle_period;
                     let mutated = matches!(action, Action::Applied | Action::Cleared);
                     if let Some(info) = &info {
                         status.config_path = info.config_path.clone();
@@ -773,6 +830,7 @@ fn run_loop(
                 Err(e) => {
                     failed = true;
                     pending_sync = false;
+                    idle_period = timings.periodic;
                     next_check = Instant::now() + timings.retry;
                     observed = None;
                     let message = e.to_string();
@@ -792,6 +850,7 @@ fn run_loop(
             if failed || last_stamp.as_ref() != Some(&current_stamp(roots)) {
                 watcher = None;
                 pending_sync = true;
+                idle_period = timings.periodic;
                 continue;
             }
             // Local inputs are unchanged. If the kernel exposes GET_STATE, only
@@ -804,13 +863,26 @@ fn run_loop(
                         let desired_len = guard.desired_len().unwrap_or(0);
                         if observed == Some(state) && state.count as usize == desired_len {
                             failed = false;
-                            next_check = Instant::now() + timings.periodic;
+                            // Keep checking quickly while waiting for the first
+                            // HMA config to appear; otherwise back off while idle.
+                            let max = if last_stamp
+                                .as_ref()
+                                .is_some_and(|stamp| stamp.config_path.is_none())
+                            {
+                                timings.periodic
+                            } else {
+                                timings.periodic_max
+                            };
+                            idle_period =
+                                next_idle_period(idle_period, timings.periodic, max);
+                            next_check = Instant::now() + idle_period;
                         } else {
                             match guard.reconcile(apply) {
                                 Ok(_) => {
                                     record_kernel_state(query, &mut query_supported, &mut observed);
                                     failed = false;
-                                    next_check = Instant::now() + timings.periodic;
+                                    idle_period = timings.periodic;
+                                    next_check = Instant::now() + idle_period;
                                 }
                                 Err(e) => {
                                     observed = None;
@@ -818,6 +890,7 @@ fn run_loop(
                                         format!("periodic reconcile failed, retrying: {e}");
                                     eprintln!("fgp-sync: {message}");
                                     failed = true;
+                                    idle_period = timings.periodic;
                                     next_check = Instant::now() + timings.retry;
                                     set_status(paths, &mut status, "error", &message, false);
                                 }
@@ -832,6 +905,7 @@ fn run_loop(
                             eprintln!("fgp-sync: falling back to periodic policy rewrite");
                         }
                         observed = None;
+                        idle_period = timings.periodic;
                     }
                 }
             }
@@ -839,13 +913,15 @@ fn run_loop(
                 match guard.reconcile(apply) {
                     Ok(_) => {
                         failed = false;
-                        next_check = Instant::now() + timings.periodic;
+                        idle_period = timings.periodic;
+                        next_check = Instant::now() + idle_period;
                     }
                     Err(e) => {
                         observed = None;
                         let message = format!("periodic reconcile failed, retrying: {e}");
                         eprintln!("fgp-sync: {message}");
                         failed = true;
+                        idle_period = timings.periodic;
                         next_check = Instant::now() + timings.retry;
                         set_status(paths, &mut status, "error", &message, false);
                     }
@@ -861,10 +937,12 @@ fn run_loop(
                 watcher = None;
                 pending_sync = true;
                 failed = false;
+                idle_period = timings.periodic;
             }
             Ok(Wake::Reattach) => {
                 watcher = None;
                 pending_sync = true;
+                idle_period = timings.periodic;
             }
             Ok(Wake::Timeout) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -873,6 +951,7 @@ fn run_loop(
                 eprintln!("fgp-sync: watch error: {e}");
                 watcher = None;
                 pending_sync = true;
+                idle_period = timings.periodic;
             }
         }
     }

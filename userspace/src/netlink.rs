@@ -437,79 +437,205 @@ mod socket {
         ))
     }
 
+    fn is_retryable(err: &io::Error) -> bool {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::UnexpectedEof
+        ) {
+            return true;
+        }
+        match err.raw_os_error() {
+            Some(code) => {
+                code == libc::EBADF
+                    || code == libc::ECONNRESET
+                    || code == libc::EPIPE
+                    || code == libc::ENOTCONN
+                    || code == libc::EAGAIN
+                    || code == libc::ETIMEDOUT
+                    || code == libc::ENODEV
+                    || code == libc::ESHUTDOWN
+            }
+            None => false,
+        }
+    }
+
+    // Keep retryable transport failures recognizable after adding context.
+    fn transport_error(context: &str, err: io::Error) -> io::Error {
+        let kind = if is_retryable(&err) {
+            io::ErrorKind::ConnectionAborted
+        } else {
+            err.kind()
+        };
+        io::Error::new(kind, format!("{context}: {err}"))
+    }
+
+    /// Persistent generic netlink connection with a cached family id and
+    /// monotonic sequence number. The daemon keeps one Client for its whole
+    /// lifetime so periodic state checks cost one send/receive round trip
+    /// instead of a new socket, bind, family lookup and close every time.
+    pub struct Client {
+        sock: Option<Socket>,
+        family: Option<u16>,
+        seq: u32,
+    }
+
+    impl Client {
+        pub fn new() -> Self {
+            Self {
+                sock: None,
+                family: None,
+                seq: 1,
+            }
+        }
+
+        fn reset(&mut self) {
+            self.sock = None;
+            self.family = None;
+        }
+
+        fn next_seq(&mut self) -> u32 {
+            let seq = self.seq;
+            self.seq = self.seq.wrapping_add(1);
+            if self.seq == 0 {
+                self.seq = 1;
+            }
+            seq
+        }
+
+        fn connect(&mut self) -> io::Result<()> {
+            if self.sock.is_some() && self.family.is_some() {
+                return Ok(());
+            }
+            self.reset();
+            let sock = Socket::open().map_err(|e| transport_error("netlink socket", e))?;
+            let family = resolve_family(&sock)
+                .map_err(|e| transport_error("generic netlink family", e))?;
+            self.sock = Some(sock);
+            self.family = Some(family);
+            Ok(())
+        }
+
+        fn request(&mut self, cmd: u8, blob: Option<&[u8]>, context: &str) -> io::Result<()> {
+            let seq = self.next_seq();
+            let sock = self.sock.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "netlink not connected")
+            })?;
+            let family = self.family.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "generic netlink family unknown",
+                )
+            })?;
+            request(sock, family, cmd, blob, seq).map_err(|e| transport_error(context, e))
+        }
+
+        fn retrying<T>(&mut self, mut op: impl FnMut(&mut Self) -> io::Result<T>) -> io::Result<T> {
+            match op(self) {
+                Ok(value) => Ok(value),
+                Err(e) if is_retryable(&e) => {
+                    self.reset();
+                    op(self)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        pub fn push_policy(&mut self, pairs: &[Pair]) -> io::Result<()> {
+            let bytes = pairs
+                .len()
+                .checked_mul(8)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "policy too large"))?;
+            if bytes > MAX_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("policy too large ({bytes} bytes)"),
+                ));
+            }
+            let data = encode_pairs(pairs);
+            self.retrying(|client| {
+                client.connect()?;
+                client.request(FGP_CMD_RESET, Some(&reset_blob(bytes)), "reset failed")?;
+                for (index, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
+                    let offset = index * CHUNK_BYTES;
+                    let blob = chunk_blob(offset, chunk);
+                    let context = format!("chunk at {offset} failed");
+                    client.request(FGP_CMD_CHUNK, Some(&blob), &context)?;
+                }
+                client.request(FGP_CMD_COMMIT, None, "commit failed")?;
+                Ok(())
+            })
+        }
+
+        pub fn push_names(&mut self, names: &[NameEntry]) -> io::Result<()> {
+            let data = encode_names(names)?;
+            self.retrying(|client| {
+                client.connect()?;
+                client.request(FGP_CMD_SET_NAMES, Some(&data), "set names failed")
+            })
+        }
+
+        pub fn query_state(&mut self) -> io::Result<PolicyState> {
+            self.retrying(|client| client.try_query_state())
+        }
+
+        fn try_query_state(&mut self) -> io::Result<PolicyState> {
+            self.connect()?;
+            let seq = self.next_seq();
+            let sock = self.sock.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "netlink not connected")
+            })?;
+            let family = self.family.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "generic netlink family unknown",
+                )
+            })?;
+            sock.send(&encode_state_query(family, seq))
+                .map_err(|e| transport_error("state query send", e))?;
+            let mut reply = [0u8; 8192];
+            for _ in 0..8 {
+                let n = sock
+                    .recv(&mut reply)
+                    .map_err(|e| transport_error("state query recv", e))?;
+                match parse_state_reply(&reply[..n], family, seq) {
+                    Ok(Some(state)) => return Ok(state),
+                    Ok(None) => continue,
+                    Err(err) => {
+                        let code = err.saturating_neg();
+                        let e = io::Error::from_raw_os_error(code);
+                        if code == libc::EOPNOTSUPP || code == libc::EINVAL {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                format!("kernel state query unavailable: {e}"),
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no kernel state reply",
+            ))
+        }
+    }
+
     pub fn push_policy(pairs: &[Pair]) -> io::Result<()> {
-        let bytes = pairs
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "policy too large"))?;
-        if bytes > MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("policy too large ({bytes} bytes)"),
-            ));
-        }
-        let sock =
-            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
-        let family = resolve_family(&sock)
-            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
-        let mut seq = 2u32;
-        request(&sock, family, FGP_CMD_RESET, Some(&reset_blob(bytes)), seq)
-            .map_err(|e| io::Error::new(e.kind(), format!("reset failed: {e}")))?;
-        let data = encode_pairs(pairs);
-        for (index, chunk) in data.chunks(CHUNK_BYTES).enumerate() {
-            let offset = index * CHUNK_BYTES;
-            seq = seq.wrapping_add(1);
-            let blob = chunk_blob(offset, chunk);
-            request(&sock, family, FGP_CMD_CHUNK, Some(&blob), seq)
-                .map_err(|e| io::Error::new(e.kind(), format!("chunk at {offset} failed: {e}")))?;
-        }
-        seq = seq.wrapping_add(1);
-        request(&sock, family, FGP_CMD_COMMIT, None, seq)
-            .map_err(|e| io::Error::new(e.kind(), format!("commit failed: {e}")))?;
-        Ok(())
+        Client::new().push_policy(pairs)
     }
 
     pub fn push_names(names: &[NameEntry]) -> io::Result<()> {
-        let data = encode_names(names)?;
-        let sock =
-            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
-        let family = resolve_family(&sock)
-            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
-        request(&sock, family, FGP_CMD_SET_NAMES, Some(&data), 2)
-            .map_err(|e| io::Error::new(e.kind(), format!("set names failed: {e}")))?;
-        Ok(())
+        Client::new().push_names(names)
     }
 
     pub fn query_state() -> io::Result<PolicyState> {
-        let sock =
-            Socket::open().map_err(|e| io::Error::new(e.kind(), format!("netlink socket: {e}")))?;
-        let family = resolve_family(&sock)
-            .map_err(|e| io::Error::new(e.kind(), format!("generic netlink family: {e}")))?;
-        let seq = 2u32;
-        sock.send(&encode_state_query(family, seq))?;
-        let mut reply = [0u8; 8192];
-        for _ in 0..8 {
-            let n = sock.recv(&mut reply)?;
-            match parse_state_reply(&reply[..n], family, seq) {
-                Ok(Some(state)) => return Ok(state),
-                Ok(None) => continue,
-                Err(err) => {
-                    let code = err.saturating_neg();
-                    let e = io::Error::from_raw_os_error(code);
-                    if code == libc::EOPNOTSUPP || code == libc::EINVAL {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("kernel state query unavailable: {e}"),
-                        ));
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "no kernel state reply",
-        ))
+        Client::new().query_state()
     }
 }
 
@@ -518,6 +644,21 @@ mod socket {
 #[cfg(test)]
 mod socket {
     use super::*;
+    pub struct Client;
+    impl Client {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn push_names(&mut self, _: &[NameEntry]) -> std::io::Result<()> {
+            panic!("test reached live push_names")
+        }
+        pub fn push_policy(&mut self, _: &[Pair]) -> std::io::Result<()> {
+            panic!("test reached live push_policy")
+        }
+        pub fn query_state(&mut self) -> std::io::Result<PolicyState> {
+            panic!("test reached live query_state")
+        }
+    }
     pub fn push_names(_: &[NameEntry]) -> std::io::Result<()> {
         panic!("test reached live push_names")
     }
@@ -530,7 +671,7 @@ mod socket {
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-pub use socket::{push_names, push_policy, query_state};
+pub use socket::{push_names, push_policy, query_state, Client};
 
 #[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {

@@ -1183,6 +1183,32 @@ mod device {
     }
 
     #[test]
+    fn inotify_file_watch_reports_write_and_replacement() {
+        let dir = Fixture::new("watch-file");
+        let file = dir.0.join("packages.list");
+        fs::write(&file, b"com.a 10001\n").unwrap();
+        let temp = dir.0.join("packages.list.tmp");
+        let watcher = Watcher::with_files(&[], &[file.clone()]).unwrap();
+        assert!(watcher.errors().is_empty());
+
+        // Unrelated files in the same directory are not watched.
+        fs::write(dir.0.join("other"), b"x").unwrap();
+        assert_eq!(
+            watcher.wait(Duration::from_millis(80)).unwrap(),
+            Wake::Timeout
+        );
+
+        // Completed in-place rewrite.
+        fs::write(&file, b"com.b 10002\n").unwrap();
+        assert_eq!(watcher.wait(DEADLINE).unwrap(), Wake::Changed);
+
+        // Atomic replacement via rename over the watched inode.
+        fs::write(&temp, b"com.c 10003\n").unwrap();
+        fs::rename(&temp, &file).unwrap();
+        assert_eq!(watcher.wait(DEADLINE).unwrap(), Wake::Reattach);
+    }
+
+    #[test]
     fn missing_watch_paths_are_reported() {
         let dir = Fixture::new("watch-errors");
         let missing = dir.0.join("does-not-exist");

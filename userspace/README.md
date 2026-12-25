@@ -104,7 +104,7 @@ for the next sync. Older kernels can omit name table support.
 
 A failed policy clear or submission retries after 2 s. Event-driven observations of
 the same invalid episode are latched and do not re-clear until a valid
-configuration returns; the 30 s reconciliation still re-applies the desired
+configuration returns; the periodic reconciliation still re-applies the desired
 empty table to override external writers.
 
 ## Daemon behavior
@@ -116,10 +116,13 @@ empty table to override external writers.
 - **Non-blocking inotify** uses `ppoll` with a timeout and
   never issues blocking reads; the read loop also checks the deadline during
   event storms. Unrelated files are filtered out; atomic replacement,
-  directory replacement and queue overflow trigger a fresh watch. Watch
-  registration failures are logged. If inotify cannot be initialized, the
-  daemon still performs the initial check and periodic checks instead of
-  skipping revocation.
+  directory replacement and queue overflow trigger a fresh watch. Watched
+  paths are the HMA-OSS config directories plus `/data/system/packages.list`
+  directly (in-place rewrite and atomic replacement are both handled), so
+  installs and uninstalls update the policy after the short debounce instead
+  of waiting for the periodic check. Watch registration failures are logged.
+  If inotify cannot be initialized, the daemon still performs the initial
+  check and periodic checks instead of skipping revocation.
 - **Bounded resources**: parsed data is owned per sync cycle and dropped
   afterwards; file descriptors are owned by RAII. Policy building stops once
   the unique pair count exceeds the kernel limit (`262144` pairs). Package
@@ -127,11 +130,17 @@ empty table to override external writers.
   captured output, and require a successful exit code plus valid parsed
   output before their data is accepted. After stdout closes, the first
   exit check delay is 2 ms and doubles up to 50 ms within the same deadline.
-- **Low idle wakeups** come from waiting for an event, signal or the 30 s
-  check. The single-threaded daemon blocks `SIGUSR1` during work. The next
-  `ppoll` atomically unblocks it so a request arriving during confirmation
-  wakes the loop even if no files change. This also works while paused or
-  without inotify. The parsed package database is cached while `packages.list` is
+- **Low idle wakeups** come from waiting for an event, signal or the adaptive
+  periodic check, and from reusing one generic netlink socket with a cached
+  family id instead of opening/resolving a socket on every operation. The
+  periodic interval starts at 30 s and doubles up to 120 s while inputs and
+  the observed kernel state are stable; any event, control request, change
+  or failure resets it to 30 s. While no HMA-OSS config exists it stays at
+  30 s so a newly created config directory is discovered promptly. The
+  single-threaded daemon blocks `SIGUSR1` during work. The next `ppoll`
+  atomically unblocks it so a request arriving during confirmation wakes the
+  loop even if no files change. This also works while paused or without
+  inotify. The parsed package database is cached while `packages.list` is
   unchanged, so configuration-only changes no longer rerun the
   PackageManager command; the cache is invalidated when `packages.list`
   changes or loading fails.
@@ -142,13 +151,14 @@ empty table to override external writers.
 - **Observed kernel state (GET_STATE)**: the kernel increments a 64-bit
   `generation` on every accepted commit and exposes `generation` + active
   `count` through `FGP_CMD_GET_STATE`. After each successful apply the daemon
-  records the observed generation/count. The 30 s periodic check then only
+  records the observed generation/count. The periodic check then only
   queries this state: if it matches and the count equals the desired table,
   nothing is rewritten; if it drifted (external writer, kernel reload, count
   mismatch), the daemon re-applies the desired table and records the new
   generation. While paused, the same query detects a non-empty external
   write and re-clears it. Kernels without `GET_STATE` (old `.ko`) fall back
-  to the previous periodic policy rewrite.
+  to the previous periodic policy rewrite, including periodically re-clearing
+  while paused.
 - Single-instance locking via `fgp-sync.lock`; failure to acquire the lock
   exits with an error instead of running unlocked.
 - `SIGTERM`/`SIGINT` stop the daemon cleanly.

@@ -21,6 +21,16 @@ const WATCH_MASK: u32 = (libc::IN_CLOSE_WRITE
     | libc::IN_MOVE_SELF
     | libc::IN_ONLYDIR) as u32;
 
+// Regular files such as /data/system/packages.list are replaced atomically
+// (rename over the old inode) by PackageManager or rewritten in place.
+// IN_CLOSE_WRITE signals a completed in-place write; link-count changes and
+// self-deletion/move signal that the path now refers to a new inode and the
+// watcher must be reattached.
+const FILE_WATCH_MASK: u32 = (libc::IN_CLOSE_WRITE
+    | libc::IN_ATTRIB
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF) as u32;
+
 const REATTACH_MASK: u32 = (libc::IN_IGNORED
     | libc::IN_Q_OVERFLOW
     | libc::IN_UNMOUNT
@@ -40,18 +50,26 @@ enum Scan {
     Reattach,
 }
 
-/// Watches only HMA-OSS config directories. Root directories such as
-/// /data/misc and /data/system see constant unrelated churn, so watching them
-/// would wake the daemon on every unrelated file event. New config directories
-/// and packages.list changes are picked up by the daemon's periodic stamp check.
+/// Watches HMA-OSS config directories and a small set of individual files.
+/// Root directories such as /data/misc and /data/system see constant unrelated
+/// churn, so watching them would wake the daemon on every unrelated file event.
+/// New config directories are still picked up by the daemon's periodic stamp
+/// check; packages.list is watched directly because installs/uninstalls are
+/// rare and hiding must follow them promptly.
 pub struct Watcher {
     fd: RawFd,
     watched: HashSet<i32>,
+    files: HashSet<i32>,
     errors: Vec<String>,
 }
 
 impl Watcher {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(config_dirs: &[PathBuf]) -> io::Result<Self> {
+        Self::with_files(config_dirs, &[])
+    }
+
+    pub fn with_files(config_dirs: &[PathBuf], files: &[PathBuf]) -> io::Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -59,10 +77,14 @@ impl Watcher {
         let mut watcher = Self {
             fd,
             watched: HashSet::new(),
+            files: HashSet::new(),
             errors: Vec::new(),
         };
         for dir in config_dirs {
             watcher.add_dir(dir);
+        }
+        for file in files {
+            watcher.add_file(file);
         }
         Ok(watcher)
     }
@@ -80,6 +102,21 @@ impl Watcher {
         let wd = unsafe { libc::inotify_add_watch(self.fd, cpath.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
             self.watched.insert(wd);
+        } else {
+            let err = io::Error::last_os_error();
+            self.errors.push(format!("{}: {err}", path.display()));
+        }
+    }
+
+    fn add_file(&mut self, path: &Path) {
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            self.errors
+                .push(format!("{}: invalid path", path.display()));
+            return;
+        };
+        let wd = unsafe { libc::inotify_add_watch(self.fd, cpath.as_ptr(), FILE_WATCH_MASK) };
+        if wd >= 0 {
+            self.files.insert(wd);
         } else {
             let err = io::Error::last_os_error();
             self.errors.push(format!("{}: {err}", path.display()));
@@ -110,6 +147,17 @@ impl Watcher {
             off += (total + 3) & !3;
             if mask & REATTACH_MASK != 0 {
                 return Scan::Reattach;
+            }
+            if self.files.contains(&wd) {
+                // A link-count change on a watched file usually means the path
+                // was atomically replaced by a new inode; reattach to it.
+                if mask & libc::IN_ATTRIB as u32 != 0 {
+                    return Scan::Reattach;
+                }
+                if mask & libc::IN_CLOSE_WRITE as u32 != 0 {
+                    return Scan::Activity;
+                }
+                continue;
             }
             if self.watched.contains(&wd) && CONFIG_NAMES.iter().any(|n| n.as_bytes() == name) {
                 return Scan::Activity;

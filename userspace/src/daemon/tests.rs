@@ -3,6 +3,24 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 #[test]
+fn idle_period_doubles_up_to_max() {
+    let base = Duration::from_secs(30);
+    let max = Duration::from_secs(120);
+    assert_eq!(next_idle_period(base, base, max), Duration::from_secs(60));
+    assert_eq!(
+        next_idle_period(Duration::from_secs(60), base, max),
+        max
+    );
+    assert_eq!(next_idle_period(max, base, max), max);
+    // Never shrink below the base interval and never exceed max.
+    assert_eq!(
+        next_idle_period(Duration::from_secs(1), base, max),
+        base
+    );
+    assert_eq!(next_idle_period(max, base, base), base);
+}
+
+#[test]
 fn wake_queued_before_wait() {
     // Keep the test runner's process-wide signal handlers untouched.
     const CHILD: &str = "FGP_TEST_WAKE_CHILD";
