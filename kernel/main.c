@@ -45,6 +45,14 @@ static __nocfi unsigned long __kallsyms_lookup_name(const char *name)
 }
 #define kallsyms_lookup_name __kallsyms_lookup_name
 
+/*
+ * Resolved via kallsyms at init so the module does not depend on an exported
+ * copy_from_user_nofault symbol (several GKI/vendor kernels do not export it).
+ */
+static long (*fgp_copy_from_user_nofault_fn)(void *dst,
+					     const void __user *src,
+					     size_t size);
+
 /**
  * user suppliable kallsyms_lookup_name address
  *
@@ -233,6 +241,11 @@ resolve:
 	aarch64_insn_patch_text_fn = (uintptr_t)kallsyms_lookup_name("aarch64_insn_patch_text");
 	if (!aarch64_insn_patch_text_fn)
 		return -ENOENT;
+
+	fgp_copy_from_user_nofault_fn = (typeof(fgp_copy_from_user_nofault_fn))
+		kallsyms_lookup_name("copy_from_user_nofault");
+	if (!fgp_copy_from_user_nofault_fn)
+		pr_warn("copy_from_user_nofault unavailable; cmdline fallback disabled\n");
 
 	smp_mb();
 

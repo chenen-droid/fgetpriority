@@ -13,6 +13,27 @@
 
 #include <linux/mm.h>
 
+#ifdef MODULE
+static __always_inline long fgp_copy_from_user_nofault(void *dst,
+						       const void __user *src,
+						       size_t size)
+{
+	long (*fn)(void *, const void __user *, size_t) =
+		READ_ONCE(fgp_copy_from_user_nofault_fn);
+
+	if (unlikely(!fn))
+		return -EFAULT;
+	return fn(dst, src, size);
+}
+#else
+static __always_inline long fgp_copy_from_user_nofault(void *dst,
+						       const void __user *src,
+						       size_t size)
+{
+	return copy_from_user_nofault(dst, src, size);
+}
+#endif
+
 #define MIN_APP_PROCESS_UID		10000
 #define MAX_APP_PROCESS_UID		19999
 #define MAX_DOMAIN_PROCESS_UID		39999
@@ -108,7 +129,7 @@ static __always_inline int getpriority_cmdline_appid(void)
 	if (len >= sizeof(buf))
 		len = sizeof(buf) - 1;
 	memset(buf, 0, sizeof(buf));
-	if (copy_from_user_nofault(buf, (const void __user *)start, len) != 0)
+	if (fgp_copy_from_user_nofault(buf, (const void __user *)start, len) != 0)
 		return 0;
 	buf[sizeof(buf) - 1] = '\0';
 	for (i = 0; i < (int)sizeof(buf) - 1; i++) {
