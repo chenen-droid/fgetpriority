@@ -6,11 +6,16 @@ SYNC="$MODDIR/bin/fgp-sync"
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 MARKER="$MODDIR/.loaded_boot"
 
+. "$MODDIR/status.sh"
+fgp_active || exit 0
+
 if pkill -15 -x fgp-sync 2>/dev/null; then
 	# Let the daemon exit and release its lock before forcing it.
 	sleep 1
 	pkill -9 -x fgp-sync 2>/dev/null
 fi
+
+fgp_start_display || echo "fgetpriority: cannot publish startup status" >&2
 
 LOADED=0
 if lsmod | grep -q fgetpriority; then
@@ -28,17 +33,33 @@ if [ "$LOADED" = 1 ]; then
 	# after the next reboot.
 	echo "fgetpriority already loaded; reboot to load the updated module" >&2
 else
+	if [ ! -f "$KO" ]; then
+		fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 缺少匹配的内核模块' '[❌Kernel · ⏸️Sync] No matching kernel module')"
+		exit 1
+	fi
 	kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
 	echo 1 > /proc/sys/kernel/kptr_restrict
 	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms | awk {'print "0x"$1'})
 	echo $kptr_set > /proc/sys/kernel/kptr_restrict
 
 	if ! insmod "$KO" kallsyms_lookup_name_fn="$addr" ; then
-		ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" || exit 1
+		if ! ksud insmod "$KO" kallsyms_lookup_name_fn="$addr"; then
+			fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 内核模块加载失败' '[❌Kernel · ⏸️Sync] Kernel module failed to load')"
+			exit 1
+		fi
 	fi
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
 fi
 
-if [ -x "$SYNC" ]; then
-	"$SYNC" --daemon >/dev/null 2>&1 &
+if [ ! -x "$SYNC" ]; then
+	fgp_publish "$(fgp_text '[⚠️内核 · ❌同步] fgp-sync 缺失或无法执行' '[⚠️Kernel · ❌Sync] Missing or non-executable fgp-sync')"
+	exit 1
+fi
+"$SYNC" --daemon >/dev/null 2>&1 &
+sync_pid=$!
+# Catch early exec/linker failures without a resident supervisor.
+sleep 1
+if ! kill -0 "$sync_pid" 2>/dev/null && ! wait "$sync_pid"; then
+	fgp_publish "$(fgp_text '[⚠️内核 · ❌同步] 同步服务启动失败' '[⚠️Kernel · ❌Sync] Failed to start sync service')"
+	exit 1
 fi

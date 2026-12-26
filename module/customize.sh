@@ -67,6 +67,11 @@ else
   ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
 fi
 
+if [ -f "$MODPATH/status.sh" ]; then
+  . "$MODPATH/status.sh"
+  fgp_save_description "$MODPATH" || ui_print "! Unable to save the default module description"
+fi
+
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in "$MODPATH"/*.sh; do chmod 0755 "$f"; done
 [ -f "$MODPATH/ko/fgetpriority.ko" ] && chmod 0644 "$MODPATH/ko/fgetpriority.ko"

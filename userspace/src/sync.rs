@@ -37,7 +37,8 @@ impl Resolved {
 
 #[derive(Debug)]
 pub enum ResolveError {
-    /// Configuration missing/unreadable/malformed: the stale policy must be cleared.
+    /// Missing and invalid inputs have the same policy semantics but distinct UI states.
+    Missing(String),
     Config(String),
     /// Transient failure (package database, policy size); keep the active table.
     Other(String),
@@ -55,7 +56,7 @@ where
     F: FnOnce() -> Result<PackageDb, String>,
 {
     let found = config::find_config(roots)
-        .ok_or_else(|| ResolveError::Config("HMA-OSS config not found".to_string()))?;
+        .ok_or_else(|| ResolveError::Missing("HMA-OSS config not found".to_string()))?;
     let rules = hma::load(&found.path, &found.dir).map_err(|e| {
         ResolveError::Config(format!("failed to parse {}: {e}", found.path.display()))
     })?;

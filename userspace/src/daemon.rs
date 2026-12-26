@@ -2,6 +2,7 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 use crate::config;
 use crate::control::{self, Writer};
+use crate::description::{Card, Publisher};
 use crate::guard::{Action, Guard, Observation, CONFIRM};
 use crate::netlink::{self, NameEntry, PolicyState};
 use crate::packages::{self, PackageDb};
@@ -103,11 +104,7 @@ impl Default for Timings {
 }
 
 fn next_idle_period(current: Duration, base: Duration, max: Duration) -> Duration {
-    current
-        .checked_mul(2)
-        .unwrap_or(max)
-        .min(max)
-        .max(base)
+    current.checked_mul(2).unwrap_or(max).min(max).max(base)
 }
 
 #[cfg(test)]
@@ -252,6 +249,7 @@ struct SyncOutcome {
     action: Action,
     info: Option<Info>,
     issue: Option<String>,
+    missing: bool,
 }
 
 #[derive(Default)]
@@ -339,7 +337,7 @@ fn observe(
                 Observation::Rules(resolved.pairs)
             }
         }
-        Err(ResolveError::Config(message)) => {
+        Err(ResolveError::Config(message) | ResolveError::Missing(message)) => {
             *issue = Some(message.clone());
             Observation::Invalid(message)
         }
@@ -359,8 +357,13 @@ fn sync_confirmed(
 ) -> io::Result<SyncOutcome> {
     let mut info = None;
     let mut issue = None;
+    let mut missing = false;
     let action = guard.process(
-        || observe(resolve(), &mut info, &mut issue),
+        || {
+            let result = resolve();
+            missing = matches!(result, Err(ResolveError::Missing(_)));
+            observe(result, &mut info, &mut issue)
+        },
         backend.apply,
         confirm,
     )?;
@@ -370,6 +373,7 @@ fn sync_confirmed(
         action,
         info,
         issue,
+        missing,
     })
 }
 
@@ -456,7 +460,23 @@ fn save_status(paths: &Paths, status: &mut Status) {
     }
 }
 
+fn mark_paused(paths: &Paths, status: &mut Status) {
+    set_status(
+        paths,
+        status,
+        "paused",
+        "policy cleared; management paused",
+        true,
+    );
+}
+
 fn set_status(paths: &Paths, status: &mut Status, action: &str, message: &str, paused: bool) {
+    if action == "paused" {
+        status.config_path.clear();
+        status.config_missing = false;
+        status.apps = 0;
+        status.pairs = 0;
+    }
     status.action = action.to_string();
     status.message = message.to_string();
     status.paused = paused;
@@ -492,7 +512,7 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
     };
     let signals = install_signals()?;
     let client = RefCell::new(netlink::Client::new());
-    run_loop(
+    let result = run_loop(
         roots,
         paths,
         Backend {
@@ -503,7 +523,9 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
         &STOP,
         Timings::default(),
         Some(&signals.waiting),
-    )
+    );
+    Publisher::new(paths).update(Card::stopped());
+    result
 }
 
 fn run_loop(
@@ -532,6 +554,7 @@ fn run_loop(
     let mut reply_after_sync: Vec<String> = Vec::new();
     let mut query_supported = true;
     let mut observed: Option<PolicyState> = None;
+    let mut display = Publisher::new(paths);
     let mut package_cache = PackageCache::default();
     let mut status = Status {
         pid: std::process::id(),
@@ -648,13 +671,7 @@ fn run_loop(
                             record_kernel_state(query, &mut query_supported, &mut observed);
                             idle_period = timings.periodic;
                             next_check = Instant::now() + idle_period;
-                            set_status(
-                                paths,
-                                &mut status,
-                                "paused",
-                                "policy cleared; management paused",
-                                true,
-                            );
+                            mark_paused(paths, &mut status);
                         }
                         Err(e) => {
                             failed = true;
@@ -679,13 +696,7 @@ fn run_loop(
                                         );
                                         idle_period = timings.periodic;
                                         next_check = Instant::now() + idle_period;
-                                        set_status(
-                                            paths,
-                                            &mut status,
-                                            "paused",
-                                            "policy cleared; management paused",
-                                            true,
-                                        );
+                                        mark_paused(paths, &mut status);
                                     }
                                     Err(e) => {
                                         observed = None;
@@ -698,6 +709,9 @@ fn run_loop(
                                 }
                             } else {
                                 observed = Some(state);
+                                if status.action == "error" {
+                                    mark_paused(paths, &mut status);
+                                }
                                 idle_period = next_idle_period(
                                     idle_period,
                                     timings.periodic,
@@ -724,6 +738,9 @@ fn run_loop(
                     match names.clear_tables(&backend) {
                         Ok(()) => {
                             failed = false;
+                            if status.action == "error" {
+                                mark_paused(paths, &mut status);
+                            }
                             idle_period = next_idle_period(
                                 idle_period,
                                 timings.periodic,
@@ -743,6 +760,7 @@ fn run_loop(
                     }
                 }
             }
+            display.update(Card::snapshot(&status, paused_cleared, observed));
             let remaining = next_check.saturating_duration_since(Instant::now());
             sleep_interruptible(stop, remaining.min(timings.wait_slice), wait_mask)?;
             continue;
@@ -779,7 +797,9 @@ fn run_loop(
                     action,
                     info,
                     issue,
+                    missing: config_missing,
                 }) => {
+                    status.config_missing = config_missing;
                     last_stamp = Some(stamp);
                     failed = false;
                     pending_sync = false;
@@ -790,6 +810,11 @@ fn run_loop(
                         status.config_path = info.config_path.clone();
                         status.apps = info.apps;
                         status.pairs = info.pairs;
+                    } else {
+                        // A confirmed missing/invalid config has no current counts.
+                        status.config_path.clear();
+                        status.apps = 0;
+                        status.pairs = 0;
                     }
                     let (name, message) = match action {
                         Action::Applied => {
@@ -873,8 +898,7 @@ fn run_loop(
                             } else {
                                 timings.periodic_max
                             };
-                            idle_period =
-                                next_idle_period(idle_period, timings.periodic, max);
+                            idle_period = next_idle_period(idle_period, timings.periodic, max);
                             next_check = Instant::now() + idle_period;
                         } else {
                             match guard.reconcile(apply) {
@@ -929,6 +953,7 @@ fn run_loop(
             }
         }
 
+        display.update(Card::snapshot(&status, true, observed));
         let remaining = next_check.saturating_duration_since(Instant::now());
         let timeout = remaining.min(timings.wait_slice);
         match Watcher::wait_for(watcher.as_ref(), timeout, wait_mask) {

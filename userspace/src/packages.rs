@@ -174,7 +174,7 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn capture(command: &mut Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+pub(crate) fn capture(command: &mut Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
     use std::io;
     use std::os::fd::AsRawFd;
     use std::thread;

@@ -53,7 +53,9 @@ fn observe_resolved(
     match sync::resolve_with(roots, load) {
         Ok(resolved) if resolved.is_empty_scope() => Observation::Empty("empty scope".into()),
         Ok(resolved) => Observation::Rules(resolved.pairs),
-        Err(ResolveError::Config(message)) => Observation::Invalid(message),
+        Err(ResolveError::Config(message) | ResolveError::Missing(message)) => {
+            Observation::Invalid(message)
+        }
         Err(ResolveError::Other(message)) => Observation::Failure(message),
     }
 }
@@ -946,6 +948,12 @@ fn cli_rejects_conflicting_or_unknown_modes() {
         parse_command(&args(&["--status"])).unwrap(),
         Some(Command::Status)
     );
+    assert_eq!(
+        parse_command(&args(&["--status-brief"])).unwrap(),
+        Some(Command::StatusBrief)
+    );
+    assert!(parse_command(&args(&["--status", "--status-brief"])).is_err());
+    assert!(parse_command(&args(&["--clear", "--status-brief"])).is_err());
     assert!(parse_command(&args(&["--once", "--dump"])).is_err());
     assert!(parse_command(&args(&["--dump", "--daemon"])).is_err());
     assert!(parse_command(&args(&["--clear", "--dump"])).is_err());
@@ -1027,12 +1035,162 @@ fn state_files_requests_and_status_roundtrip() {
         action: "paused".into(),
         message: "manual=clear".into(),
         config_path: "/x/config.json".into(),
+        config_missing: false,
         apps: 3,
         pairs: 7,
     };
     status.write(&paths).unwrap();
     let parsed = Status::read(&paths).unwrap();
     assert_eq!(parsed, status);
+}
+
+#[test]
+fn brief_status_keeps_live_observations_and_last_record_separate() {
+    let fixture = Fixture::new("brief");
+    let paths = Paths::new(&fixture.0);
+    let empty = brief_status(&paths, None);
+    assert_eq!(
+        empty,
+        "daemon_running=0\ndaemon_pid=0\npaused=0\nkernel_available=0\nlast_action=none\n"
+    );
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+
+    let mut status = Status {
+        action: "applied".into(),
+        config_path: "/unavailable/config.json".into(),
+        updated: 1234,
+        apps: 4,
+        pairs: 99,
+        ..Status::default()
+    };
+    status.write(&paths).unwrap();
+    paths.set_paused().unwrap();
+    let old = fs::read(paths.status()).unwrap();
+    let out = brief_status(
+        &paths,
+        Some(netlink::PolicyState {
+            generation: 7,
+            count: 0,
+        }),
+    );
+    assert!(out.contains("paused=1\nkernel_available=1\nkernel_generation=7\nkernel_pairs=0\n"));
+    assert!(
+        out.contains("last_action=applied\nlast_update_unix=1234\nlast_apps=4\nlast_pairs=99\n")
+    );
+    assert!(!out.contains("config.json"));
+    assert_eq!(fs::read(paths.status()).unwrap(), old);
+    assert!(paths.is_paused());
+
+    status.action = "error".into();
+    status.message = "error=42\nlast_pairs=123".into();
+    status.write(&paths).unwrap();
+    let error = brief_status(&paths, None);
+    assert!(!error.contains("\nlast_pairs=") && !error.contains("\nkernel_pairs="));
+    assert!(error.contains("last_message=error=42 last_pairs=123\n"));
+
+    for (missing, file, reason) in [
+        (true, "", "missing"),
+        (false, "", "invalid"),
+        (false, "config.json", "empty"),
+    ] {
+        status.action = "latched".into();
+        status.config_missing = missing;
+        status.config_path = file.into();
+        status.write(&paths).unwrap();
+        let out = brief_status(&paths, None);
+        assert!(out.contains(&format!("last_clear_reason={reason}\n")));
+        assert!(!out.contains("last_apps="));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn legacy_card_preserves_metadata_and_respects_disable_and_remove() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let fixture = Fixture::new("manager-card");
+    let helper = fixture.0.join("status.sh");
+    let prop = fixture.0.join("module.prop");
+    fs::write(&helper, include_str!("../../module/status.sh")).unwrap();
+    let original = "id=fgetpriority-next\nversionCode=42\ndescription=default\nupdateJson=https://example.org/v?a=1&b=2\n";
+    fs::write(&prop, original).unwrap();
+    let publish = |description: &str| {
+        std::process::Command::new("sh")
+            .arg(&helper)
+            .arg(description)
+            .status()
+            .unwrap()
+            .success()
+    };
+    let text = "[✅内核 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则";
+    assert!(publish(text));
+    let expected = original.replace("default", text);
+    assert_eq!(fs::read_to_string(&prop).unwrap(), expected);
+    assert_eq!(
+        fs::metadata(&prop).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(!publish("invalid\nversionCode=0"));
+    assert!(!publish("invalid\rversionCode=0"));
+    for marker in ["disable", "remove"] {
+        let path = fixture.0.join(marker);
+        fs::write(&path, "").unwrap();
+        assert!(!publish("ignored"));
+        fs::remove_file(path).unwrap();
+    }
+    let target = fixture.0.join("saved.prop");
+    fs::rename(&prop, &target).unwrap();
+    symlink(&target, &prop).unwrap();
+    assert!(!publish("ignored"));
+    assert_eq!(fs::read_to_string(target).unwrap(), expected);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn legacy_card_normalizes_line_endings_and_restores_only_its_description() {
+    let fixture = Fixture::new("legacy-description");
+    let helper = fixture.0.join("status.sh");
+    let prop = fixture.0.join("module.prop");
+    let backup = fixture.0.join(".fgp-description");
+    fs::write(&helper, include_str!("../../module/status.sh")).unwrap();
+    let publish = |value: &str| {
+        assert!(std::process::Command::new("sh")
+            .arg(&helper)
+            .arg(value)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let base =
+        "id=fgetpriority-next\nversionCode=10\ndescription=default = yes\nupdateJson=first\n";
+    let card = "[✅Kernel · ✅Sync] HMA-OSS | 1 app · 2 pairs";
+    for input in [
+        base.replace('\n', "\r\n"),
+        base.replacen('\n', "\r\n", 1),
+        base.trim_end().into(),
+    ] {
+        fs::write(&prop, input).unwrap();
+        publish(card);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "10\ndefault = yes\n");
+        let shown = base.replace("default = yes", card);
+        assert_eq!(fs::read_to_string(&prop).unwrap(), shown);
+        fs::write(&prop, shown.replace("first", "second")).unwrap();
+        fs::write(fixture.0.join("disable"), "").unwrap();
+        publish("--restore");
+        assert_eq!(
+            fs::read_to_string(&prop).unwrap(),
+            base.replace("first", "second")
+        );
+        fs::remove_file(fixture.0.join("disable")).unwrap();
+        for changed in [
+            shown.replace("Code=10", "Code=11"),
+            shown.replace(card, "edited"),
+        ] {
+            fs::write(&prop, &changed).unwrap();
+            publish("--restore");
+            assert_eq!(fs::read_to_string(&prop).unwrap(), changed);
+        }
+        fs::remove_file(&backup).unwrap();
+    }
 }
 
 #[test]
@@ -1421,6 +1579,8 @@ mod device {
         let status = Status::read(&paths).expect("status file");
         assert!(status.paused);
         assert_eq!(status.action, "paused");
+        assert_eq!((status.apps, status.pairs), (0, 0));
+        assert!(status.config_path.is_empty());
 
         // Config changes while paused are ignored.
         fs::write(&config_path, r#"{"scope":{}}"#).unwrap();

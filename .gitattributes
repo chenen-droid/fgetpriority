@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+module/*.sh text eol=lf
+module/module.prop text eol=lf

@@ -20,7 +20,7 @@ The module ZIP workflow copies it to `module/bin/fgp-sync`.
 ## Usage
 
 ```sh
-fgp-sync [--once | --dump | --daemon | --clear | --resume | --status]
+fgp-sync [--once | --dump | --daemon | --clear | --resume | --status | --status-brief]
 ```
 
 All modes are mutually exclusive; combining them exits with status 2.
@@ -45,13 +45,47 @@ With no mode flag, `--once` is the default.
   stored sync result, current configuration classification, and (when the
   loaded kernel supports `FGP_CMD_GET_STATE`) the observed kernel table
   generation and pair count.
+- `--status-brief` prints read-only `key=value` records for Action. It checks the
+  daemon, pause marker and kernel table, then reports the last stored event.
+  It never resolves configuration or starts a PackageManager command.
+  Read `kernel_pairs` only when `kernel_available=1`. The optional `last_apps`
+  and `last_pairs` describe the last applied or unchanged configuration. A
+  confirmed clear reports `last_clear_reason` (missing, invalid or empty).
+
+### Root manager status
+
+`service.sh` detects the locale and resolves `ksud` or `apd` from trusted
+PATH entries and known installation directories. It probes temporary
+`override.description` support with its startup message and passes the same
+absolute executable path to the daemon in `FGP_MANAGER_BIN`. Action uses the
+same discovery logic without writing a probe.
+
+Other managers use an atomic, single-line replacement of the installed
+`module.prop` description. The installer saves the version code and default
+description in `.fgp-description`. The first fallback write also creates
+this backup if missing. On return to native overrides, uninstall, or an
+observed disable/removal during publication, the helper can restore the
+description for that version while preserving unrelated metadata. It accepts
+both LF and CRLF and writes LF.
+
+The daemon uses its existing events and kernel observations. Identical cards
+skip file access and child processes. A failed publication of the same card
+can retry on a regular event after five minutes. There is no separate polling
+timer. A daemon launched outside the module service without `FGP_DISPLAY`
+does not publish a card.
+
+The card is a snapshot. A forced stop or disabling the module before it
+can run cleanup can leave the last description visible. No separate service
+watches for this. Action runs `fgp-sync --status-brief` once. It never requests
+a sync or changes pause state. Use `--status` to resolve the configuration
+again when troubleshooting.
 
 ### Exit status
 
 - `--once`: 0 when the table was updated or the request succeeded (including
   a fail-open clear for an invalid/empty configuration); 1 on resolution,
   upload, clearing or daemon-request failure; 2 for usage errors.
-- `--dump` / `--status`: 0 when the read-only check completed; 1 only for
+- `--dump` / `--status` / `--status-brief`: 0 when the read-only check completed; 1 only for
   dump resolution failures.
 - `--clear` / `--resume`: 0 when the operation and daemon reply succeeded;
   1 otherwise.

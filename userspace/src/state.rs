@@ -34,6 +34,10 @@ impl Paths {
         Self::new(DEFAULT_MODULE_DIR)
     }
 
+    pub fn module_dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn lock(&self) -> PathBuf {
         self.dir.join("fgp-sync.lock")
     }
@@ -210,6 +214,7 @@ pub struct Status {
     pub action: String,
     pub message: String,
     pub config_path: String,
+    pub config_missing: bool,
     pub apps: usize,
     pub pairs: usize,
 }
@@ -229,13 +234,14 @@ impl Status {
 
     pub fn render(&self) -> String {
         format!(
-            "pid={}\npaused={}\nupdated={}\naction={}\nmessage={}\nconfig_path={}\napps={}\npairs={}\n",
+            "pid={}\npaused={}\nupdated={}\naction={}\nmessage={}\nconfig_path={}\nconfig_missing={}\napps={}\npairs={}\n",
             self.pid,
             if self.paused { 1 } else { 0 },
             self.updated,
             clean_message(&self.action),
             clean_message(&self.message),
             clean_message(&self.config_path),
+            u8::from(self.config_missing),
             self.apps,
             self.pairs
         )
@@ -254,6 +260,7 @@ impl Status {
                 "action" => status.action = value.to_string(),
                 "message" => status.message = value.to_string(),
                 "config_path" => status.config_path = value.to_string(),
+                "config_missing" => status.config_missing = value == "1",
                 "apps" => status.apps = value.parse().unwrap_or(0),
                 "pairs" => status.pairs = value.parse().unwrap_or(0),
                 _ => {}

@@ -3,5 +3,5 @@ name=fgetpriority-next
 version=v0.0.10
 versionCode=10
 author=xx, frknkrc44, chenen-droid
-description=A kernel module to hide some syscall results.
+description=HMA-OSS rule sync for fgetpriority. Reboot after installation.
 updateJson=https://github.com/chenen-droid/fgetpriority/releases/latest/download/update.json

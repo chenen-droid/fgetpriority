@@ -1,0 +1,92 @@
+#!/system/bin/sh
+# Read-only diagnostics. Do not start the daemon or change the pause marker.
+MODDIR=${0%/*}
+. "$MODDIR/status.sh"
+fgp_locale
+fgp_detect_manager
+
+cr=$(printf '\r')
+while IFS= read -r line || [ -n "$line" ]; do
+	line=${line%"$cr"}
+	case "$line" in version=*) version=${line#version=}; break ;; esac
+done < "$MODDIR/module.prop"
+printf 'fgetpriority-next  %s\n\n' "$version"
+case "$FGP_MANAGER" in
+	ksu) printf 'KernelSU %s\n' "$KSU_VER" ;;
+	apatch) printf 'APatch %s\n' "$APATCH_VER" ;;
+	magisk) printf 'Magisk %s\n' "$MAGISK_VER" ;;
+esac
+release=$(uname -r)
+printf 'Linux %s' "${release%%-*}"
+case "$release" in
+	*-android[0-9]*)
+		branch=${release#*-android}
+		minor=${release#*.}
+		printf '  ·  KMI android%s-%s.%s' "${branch%%-*}" "${release%%.*}" "${minor%%.*}" ;;
+esac
+printf '\n'
+
+if ! result=$("$MODDIR/bin/fgp-sync" --status-brief); then
+	fgp_text '无法读取 fgp-sync 状态' 'Cannot read fgp-sync status' >&2
+	exit 1
+fi
+
+# These fields are data, never shell statements.
+daemon= pid= paused= kernel= gen= count= apps= pairs= updated= action= message= reason=
+while IFS='=' read -r key value; do
+	case "$key" in
+		daemon_running) daemon=$value ;;
+		daemon_pid) pid=$value ;;
+		paused) paused=$value ;;
+		kernel_available) kernel=$value ;;
+		kernel_generation) gen=$value ;;
+		kernel_pairs) count=$value ;;
+		last_apps) apps=$value ;;
+		last_pairs) pairs=$value ;;
+		last_update_unix) updated=$value ;;
+		last_action) action=$value ;;
+		last_message) message=$value ;;
+		last_clear_reason) reason=$value ;;
+	esac
+done <<EOF
+$result
+EOF
+
+printf '\n'
+fgp_text '【当前状态】' '[Current status]'
+if [ "$daemon" = 1 ]; then
+	fgp_text "✅ 同步服务运行中  PID $pid" "✅ Sync service running  PID $pid"
+else
+	fgp_text '❌ 同步服务未运行' '❌ Sync service not running'
+fi
+if [ "$paused" = 1 ]; then fgp_text '⏸️ 已手动暂停' '⏸️ Manually paused'; fi
+if [ "$kernel" = 1 ]; then
+	fgp_text '✅ 内核通信正常' '✅ Kernel reachable'
+	fgp_text "内核规则表  $count 对规则 · Generation $gen" "Kernel table  $count pairs · Generation $gen"
+else
+	fgp_text '⚠️ 无法查询内核状态' '⚠️ Kernel state unavailable'
+fi
+
+printf '\n'
+fgp_text '【HMA-OSS 最近同步记录】' '[Last HMA-OSS sync event]'
+if [ -n "$apps" ] && [ -n "$pairs" ]; then
+	fgp_text "作用域 $apps 个应用 · $pairs 对规则" "Scoped apps  $apps · Rule pairs  $pairs"
+fi
+if [ -n "$updated" ] && [ "$updated" != 0 ]; then
+	date -d "@$updated" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s\n' "$updated"
+fi
+case "$action" in
+	applied) fgp_text '同步成功' 'Rules applied' ;;
+	unchanged) fgp_text '规则无变化' 'Rules unchanged' ;;
+	cleared|latched)
+		case "$reason" in
+			empty) fgp_text '作用域为空，规则已清空' 'Empty scope, rules cleared' ;;
+			missing) fgp_text '未找到配置，规则已清空' 'Config missing, rules cleared' ;;
+			invalid) fgp_text '配置异常，规则已清空' 'Invalid config, rules cleared' ;;
+			*) fgp_text '规则已清空' 'Rules cleared' ;;
+		esac ;;
+	paused) fgp_text '已暂停' 'Paused' ;;
+	starting|resuming) fgp_text '正在启动同步' 'Starting sync' ;;
+	error) printf '❌ %s\n' "$message" ;;
+	*) fgp_text '暂无记录' 'No record' ;;
+esac

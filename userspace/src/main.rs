@@ -3,6 +3,8 @@ mod config;
 mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod daemon;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+mod description;
 mod guard;
 mod hma;
 mod netlink;
@@ -24,10 +26,11 @@ use std::time::Duration;
 use sync::{ResolveError, Resolved};
 
 const USAGE: &str =
-    "usage: fgp-sync [--once | --dump | --daemon | --clear | --resume | --status]\n\
+    "usage: fgp-sync [--once | --dump | --daemon | --clear | --resume | --status | --status-brief]\n\
   --clear   clear the active table and pause daemon management until --resume\n\
   --resume  resume daemon management and apply the current configuration\n\
   --status  read-only diagnostics: daemon state, pause flag, last sync, config summary\n\
+  --status-brief  live daemon/kernel and last sync as key=value, no config resolution\n\
   --once    resolve config and apply once (default); routes through a running daemon\n\
   --dump    read-only; print resolved caller/target appId pairs\n\
   --daemon  keep watching HMA-OSS config and re-sync";
@@ -40,6 +43,7 @@ enum Command {
     Clear,
     Resume,
     Status,
+    StatusBrief,
 }
 
 fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
@@ -53,6 +57,7 @@ fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
             "--clear" => Command::Clear,
             "--resume" => Command::Resume,
             "--status" => Command::Status,
+            "--status-brief" => Command::StatusBrief,
             other => return Err(format!("unknown argument: {other}")),
         };
         if let Some(previous) = mode {
@@ -71,8 +76,10 @@ fn roots() -> Vec<PathBuf> {
 }
 
 fn needs_confirm(result: &Result<Resolved, ResolveError>) -> bool {
-    matches!(result, Err(ResolveError::Config(_)))
-        || matches!(result, Ok(resolved) if resolved.is_empty_scope())
+    matches!(
+        result,
+        Err(ResolveError::Config(_) | ResolveError::Missing(_))
+    ) || matches!(result, Ok(resolved) if resolved.is_empty_scope())
 }
 
 /// One-shot mode confirms a failed/empty observation before clearing, so a
@@ -132,7 +139,7 @@ fn run_once_direct() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Err(ResolveError::Config(message)) => {
+        Err(ResolveError::Config(message) | ResolveError::Missing(message)) => {
             eprintln!("fgp-sync: {message}");
             match submit(&[], &[]) {
                 Ok(()) => {
@@ -212,6 +219,57 @@ fn command_write(paths: &Paths, command: RequestCommand) -> ExitCode {
     }
 }
 
+/// Machine-readable Action data. Keep the live observations separate from
+/// the last daemon event. This path never resolves apps or loads packages.
+fn brief_status(paths: &Paths, kernel: Option<netlink::PolicyState>) -> String {
+    use std::fmt::Write;
+
+    let pid = control::daemon_pid(paths);
+    let mut out = format!(
+        "daemon_running={}\ndaemon_pid={}\npaused={}\nkernel_available={}\n",
+        u8::from(pid.is_some()),
+        pid.unwrap_or(0),
+        u8::from(paths.is_paused()),
+        u8::from(kernel.is_some())
+    );
+    if let Some(state) = kernel {
+        writeln!(
+            out,
+            "kernel_generation={}\nkernel_pairs={}",
+            state.generation, state.count
+        )
+        .unwrap();
+    }
+    let Some(last) = state::Status::read(paths) else {
+        out.push_str("last_action=none\n");
+        return out;
+    };
+    writeln!(
+        out,
+        "last_action={}\nlast_update_unix={}",
+        last.action, last.updated
+    )
+    .unwrap();
+    match last.action.as_str() {
+        "applied" | "unchanged" if !last.config_path.is_empty() => {
+            writeln!(out, "last_apps={}\nlast_pairs={}", last.apps, last.pairs).unwrap();
+        }
+        "cleared" | "latched" => {
+            let reason = if last.config_missing {
+                "missing"
+            } else if last.config_path.is_empty() {
+                "invalid"
+            } else {
+                "empty"
+            };
+            writeln!(out, "last_clear_reason={reason}").unwrap();
+        }
+        "error" => writeln!(out, "last_message={}", last.message).unwrap(),
+        _ => {}
+    }
+    out
+}
+
 fn print_status(paths: &Paths) {
     match control::daemon_pid(paths) {
         Some(pid) => println!("daemon: running (pid {pid})"),
@@ -255,6 +313,7 @@ fn print_status(paths: &Paths) {
             resolved.config_path.display()
         ),
         Err(ResolveError::Config(message)) => println!("config_now: invalid: {message}"),
+        Err(ResolveError::Missing(message)) => println!("config_now: missing: {message}"),
         Err(ResolveError::Other(message)) => println!("config_now: unavailable: {message}"),
     }
     match netlink::query_state() {
@@ -296,13 +355,21 @@ fn main() -> ExitCode {
             print_status(&paths);
             ExitCode::SUCCESS
         }
+        Command::StatusBrief => {
+            print!("{}", brief_status(&paths, netlink::query_state().ok()));
+            ExitCode::SUCCESS
+        }
         Command::Once => command_write(&paths, RequestCommand::Once),
         Command::Dump => match sync::resolve(&roots()) {
             Ok(resolved) => {
                 print_dump(&resolved);
                 ExitCode::SUCCESS
             }
-            Err(ResolveError::Config(message)) | Err(ResolveError::Other(message)) => {
+            Err(
+                ResolveError::Config(message)
+                | ResolveError::Missing(message)
+                | ResolveError::Other(message),
+            ) => {
                 eprintln!("fgp-sync: {message}");
                 ExitCode::FAILURE
             }

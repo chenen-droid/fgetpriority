@@ -9,4 +9,10 @@ fi
 # Do not unload the kernel module at runtime: in-flight syscalls may still
 # reference module code that rmmod would free. Removal completes on reboot.
 
+MODDIR=${0%/*}
+if [ -f "$MODDIR/status.sh" ] && [ -f "$MODDIR/.fgp-description" ]; then
+	. "$MODDIR/status.sh"
+	fgp_write_prop --restore || :
+fi
+
 # EOF
