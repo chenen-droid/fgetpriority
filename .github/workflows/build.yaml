@@ -144,7 +144,7 @@ jobs:
               "version": "${VERSION}",
               "versionCode": ${VERSION_CODE},
               "zipUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/${ZIP}",
-              "changelog": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/changelog.md"
+              "changelog": "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/updates/changelog.md"
             }
             EOF
             cat module/update.json
@@ -162,5 +162,21 @@ jobs:
           body: "${{ github.event.head_commit.message }}"
           files: |
             module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
-            module/update.json
-            module/changelog.md
+
+      # Keep the release assets to the module ZIP only; the KernelSU update
+      # feed lives on the generated `updates` branch (served via raw GitHub).
+      - name: Publish update feed
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true' && github.ref == 'refs/heads/master'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+            set -euo pipefail
+            FEED_DIR=$(mktemp -d)
+            cp module/update.json module/changelog.md "$FEED_DIR/"
+            cd "$FEED_DIR"
+            git init -q
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add update.json changelog.md
+            git commit -q -m "chore(feed): ${{ steps.zip.outputs.VERSION }}"
+            git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/updates

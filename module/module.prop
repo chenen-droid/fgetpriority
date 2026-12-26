@@ -4,4 +4,4 @@ version=v0.0.11
 versionCode=11
 author=xx, frknkrc44, chenen-droid
 description=HMA-OSS rule sync for fgetpriority. Reboot after installation.
-updateJson=https://github.com/chenen-droid/fgetpriority/releases/latest/download/update.json
+updateJson=https://raw.githubusercontent.com/chenen-droid/fgetpriority/updates/update.json
