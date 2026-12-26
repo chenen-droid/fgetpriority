@@ -118,6 +118,21 @@ jobs:
           path: module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
           if-no-files-found: error
 
+      - name: Create changelog
+        run: |
+            set -euo pipefail
+            VERSION="${{ steps.zip.outputs.VERSION }}"
+            PREV_TAG=$(git describe --tags --abbrev=0 --exclude="${VERSION}" HEAD^ 2>/dev/null || true)
+            RANGE="${PREV_TAG:+${PREV_TAG}..}HEAD"
+            {
+              echo "## ${VERSION}"
+              echo
+              git log --no-merges --invert-grep --grep='^chore(release): ' \
+                    --pretty=format:'- %s' "$RANGE"
+              echo
+            } > module/changelog.md
+            cat module/changelog.md
+
       - name: Create update.json
         run: |
             set -euo pipefail
@@ -129,7 +144,7 @@ jobs:
               "version": "${VERSION}",
               "versionCode": ${VERSION_CODE},
               "zipUrl": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/${ZIP}",
-              "changelog": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${VERSION}"
+              "changelog": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/changelog.md"
             }
             EOF
             cat module/update.json
@@ -148,3 +163,4 @@ jobs:
           files: |
             module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
             module/update.json
+            module/changelog.md
