@@ -45,15 +45,35 @@ pub enum ResolveError {
 }
 
 pub fn resolve(roots: &[PathBuf]) -> Result<Resolved, ResolveError> {
-    resolve_with(roots, packages::load)
+    resolve_with_rules(roots, |rules| {
+        let mut db = packages::load_base()?;
+        if rules.needs_system_flags(&db) && !db.load_system_flags() {
+            return Err("cannot load system package flags".to_string());
+        }
+        Ok(db)
+    })
 }
 
-/// Resolve with an injected package source. When the configuration has no
-/// scoped apps the package database is not consulted at all, so clearing an
-/// explicitly empty configuration never depends on PackageManager.
+/// Resolve with an injected package source that does not need to know whether
+/// system-package flags are used. Existing callers and tests use this entry.
 pub fn resolve_with<F>(roots: &[PathBuf], load_packages: F) -> Result<Resolved, ResolveError>
 where
     F: FnOnce() -> Result<PackageDb, String>,
+{
+    resolve_with_rules(roots, |_| load_packages())
+}
+
+/// Resolve with a package loader that receives the parsed rules, so it can
+/// load the base package list first and only run
+/// `cmd package list packages -s` when an installed whitelist entry needs the
+/// system-package flag. When the configuration has no scoped apps the package
+/// database is not consulted at all.
+pub fn resolve_with_rules<F>(
+    roots: &[PathBuf],
+    load_packages: F,
+) -> Result<Resolved, ResolveError>
+where
+    F: FnOnce(&hma::HmaRules) -> Result<PackageDb, String>,
 {
     let found = config::find_config(roots)
         .ok_or_else(|| ResolveError::Missing("HMA-OSS config not found".to_string()))?;
@@ -69,7 +89,7 @@ where
             names: Vec::new(),
         });
     }
-    let db = load_packages().map_err(ResolveError::Other)?;
+    let db = load_packages(&rules).map_err(ResolveError::Other)?;
     let pairs = policy::build(&rules, &db)
         .map_err(|e| ResolveError::Other(format!("policy too large: {e}")))?;
     let names = build_names(&pairs, &db);

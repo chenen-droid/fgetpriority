@@ -21,6 +21,7 @@ pub struct Package {
 pub struct PackageDb {
     entries: Vec<Package>,
     index: HashMap<String, usize>,
+    system_flags_loaded: bool,
 }
 
 impl PackageDb {
@@ -140,7 +141,12 @@ impl PackageDb {
                 self.entries[i].system = true;
             }
         }
+        self.system_flags_loaded = true;
         true
+    }
+
+    pub fn has_system_flags(&self) -> bool {
+        self.system_flags_loaded
     }
 
     pub fn load_packages_file(&mut self, path: &Path) -> bool {
@@ -337,10 +343,10 @@ fn run_capture(args: &[&str]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-/// Load packages from packages.list, falling back to `cmd package list -U`,
-/// then mark system packages. Any failed query is an error so callers do not
-/// apply a policy computed from incomplete package metadata.
-pub fn load() -> Result<PackageDb, String> {
+/// Load the installed package list (UIDs only) without the system-package
+/// query.  Callers decide whether system flags are needed from the parsed
+/// rules and this database.
+pub fn load_base() -> Result<PackageDb, String> {
     let mut db = PackageDb::new();
     if !db.load_packages_file(Path::new(PACKAGES_LIST)) {
         let _ = db.load_packages_cmd();
@@ -348,8 +354,20 @@ pub fn load() -> Result<PackageDb, String> {
     if db.is_empty() {
         return Err("cannot load package list".to_string());
     }
-    if !db.load_system_flags() {
+    Ok(db)
+}
+
+/// Load packages from packages.list, falling back to `cmd package list -U`,
+/// then optionally mark system packages. Any failed query needed for the
+/// policy is an error so callers do not apply incomplete metadata.
+pub fn load_for(need_system_flags: bool) -> Result<PackageDb, String> {
+    let mut db = load_base()?;
+    if need_system_flags && !db.load_system_flags() {
         return Err("cannot load system package flags".to_string());
     }
     Ok(db)
+}
+
+pub fn load() -> Result<PackageDb, String> {
+    load_for(true)
 }

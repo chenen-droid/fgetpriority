@@ -22,8 +22,12 @@ struct fgp_pair {
 	unsigned int target;
 };
 
+#define FGP_CALLER_BITMAP_WORDS \
+	((FGP_APP_UID_MAX - FGP_APP_UID_MIN + 1u + 63u) / 64u)
+
 struct fgp_policy {
 	unsigned int count;
+	u64 callers[FGP_CALLER_BITMAP_WORDS];
 	struct fgp_pair pairs[];
 };
 
@@ -41,6 +45,13 @@ struct fgp_names {
 
 static struct fgp_policy __rcu *fgp_active_policy;
 static struct fgp_names __rcu *fgp_active_names;
+/*
+ * Lock-free superset of appIds that currently have at least one rule.
+ * Publishers OR new bits before RCU-publishing the policy and only narrow the
+ * bitmap after synchronize_rcu(), so the hot path may read it without RCU and
+ * can only see false positives, never miss an active caller.
+ */
+static u64 fgp_uid_callers[FGP_CALLER_BITMAP_WORDS];
 static DEFINE_MUTEX(fgp_policy_lock);
 static void *fgp_staging;
 static unsigned int fgp_staging_total;
@@ -51,6 +62,16 @@ static unsigned long long fgp_generation;
 static const char *fgp_names_strings(const struct fgp_names *names)
 {
 	return (const char *)(names->entries + names->count);
+}
+
+static __always_inline bool fgp_policy_caller_has_rules(unsigned int appid)
+{
+	unsigned int idx;
+
+	if (appid < FGP_APP_UID_MIN || appid > FGP_APP_UID_MAX)
+		return false;
+	idx = appid - FGP_APP_UID_MIN;
+	return ((READ_ONCE(fgp_uid_callers[idx >> 6]) >> (idx & 63)) & 1u) != 0;
 }
 
 static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
@@ -227,7 +248,7 @@ out:
 static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct fgp_policy *old, *new_policy = NULL;
-	unsigned int i, applied_count = 0;
+	unsigned int i, w, applied_count = 0;
 
 	if (fgp_genl_version_ok(info))
 		return -EPROTONOSUPPORT;
@@ -267,18 +288,37 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 		}
 		new_policy->count = count;
 		memcpy(new_policy->pairs, src, fgp_staging_total);
+		for (i = 0; i < count; i++) {
+			unsigned int bit = src[i].caller - FGP_APP_UID_MIN;
+
+			new_policy->callers[bit >> 6] |= 1ULL << (bit & 63);
+		}
 		applied_count = count;
 	}
+
+	/* Publish new caller bits before the policy becomes visible. */
+	for (w = 0; w < FGP_CALLER_BITMAP_WORDS; w++) {
+		u64 bits = new_policy ? new_policy->callers[w] : 0;
+
+		WRITE_ONCE(fgp_uid_callers[w],
+			   READ_ONCE(fgp_uid_callers[w]) | bits);
+	}
+	smp_wmb();
 
 	old = rcu_access_pointer(fgp_active_policy);
 	rcu_assign_pointer(fgp_active_policy, new_policy);
 	fgp_generation++;
-	mutex_unlock(&fgp_policy_lock);
 
+	/* Keep the union visible until old-policy readers have drained. */
 	if (old) {
 		synchronize_rcu();
 		kvfree(old);
 	}
+	for (w = 0; w < FGP_CALLER_BITMAP_WORDS; w++)
+		WRITE_ONCE(fgp_uid_callers[w],
+			   new_policy ? new_policy->callers[w] : 0);
+	mutex_unlock(&fgp_policy_lock);
+
 	pr_debug("fgp policy applied: %u pair(s)\n", applied_count);
 	return 0;
 }
@@ -446,6 +486,7 @@ static void fgp_policy_exit(void)
 {
 	struct fgp_policy *old;
 	struct fgp_names *old_names;
+	unsigned int w;
 
 	genl_unregister_family(&fgp_genl_family);
 
@@ -466,4 +507,6 @@ static void fgp_policy_exit(void)
 		kvfree(old);
 		kvfree(old_names);
 	}
+	for (w = 0; w < FGP_CALLER_BITMAP_WORDS; w++)
+		WRITE_ONCE(fgp_uid_callers[w], 0);
 }

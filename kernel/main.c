@@ -53,6 +53,10 @@ static long (*fgp_copy_from_user_nofault_fn)(void *dst,
 					     const void __user *src,
 					     size_t size);
 
+/* Optional native helpers; absent on some trimmed GKI/vendor builds. */
+static uintptr_t fgp_kallsyms_lookup_size_offset_fn;
+static uintptr_t fgp_kallsyms_walk_fn;
+
 /**
  * user suppliable kallsyms_lookup_name address
  *
@@ -118,6 +122,30 @@ static int compat_kallsyms_lookup_size_offset(unsigned long addr, unsigned long 
 	return 1;
 }
 #define kallsyms_lookup_size_offset compat_kallsyms_lookup_size_offset
+
+#ifdef MODULE
+static noinline __nocfi int fgp_native_lookup_size_offset(unsigned long addr,
+						      unsigned long *symbolsize,
+						      unsigned long *offset)
+{
+	int (*fn)(unsigned long, unsigned long *, unsigned long *) =
+		(void *)READ_ONCE(fgp_kallsyms_lookup_size_offset_fn);
+
+	if (!fn)
+		return 0;
+	return fn(addr, symbolsize, offset);
+}
+#else
+static int fgp_native_lookup_size_offset(unsigned long addr,
+					 unsigned long *symbolsize,
+					 unsigned long *offset)
+{
+	(void)addr;
+	(void)symbolsize;
+	(void)offset;
+	return 0;
+}
+#endif
 
 static int bootstrap_kallsyms_lookup_name(uintptr_t ptr)
 {
@@ -247,6 +275,10 @@ resolve:
 	if (!fgp_copy_from_user_nofault_fn)
 		pr_warn("copy_from_user_nofault unavailable; cmdline fallback disabled\n");
 
+	fgp_kallsyms_lookup_size_offset_fn =
+		kallsyms_lookup_name("kallsyms_lookup_size_offset");
+	fgp_kallsyms_walk_fn = kallsyms_lookup_name("kallsyms_on_each_symbol");
+
 	smp_mb();
 
 	return 0;
@@ -280,17 +312,22 @@ static size_t get_ksym_size(uintptr_t symbol_addr)
 	unsigned long offset = 0;
 	unsigned long symbolsize = 0;
 
-	if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset)) {
+	/* Prefer the native lookup; some kernels trim it, keep the parser fallback. */
+	if (!fgp_native_lookup_size_offset(symbol_addr, &symbolsize, &offset) ||
+	    !symbolsize) {
+		offset = 0;
+		symbolsize = 0;
+		if (!kallsyms_lookup_size_offset(symbol_addr, &symbolsize, &offset))
+			symbolsize = 0;
+	}
+	if (!symbolsize) {
 		pr_warn("%s: failed to resolve symbol size for 0x%lx\n",
 			__func__, symbol_addr);
 		return 0;
 	}
-
-	if (!symbolsize) {
-		pr_warn("%s: zero symbol size for 0x%lx (offset 0x%lx)\n",
-			__func__, symbol_addr, offset);
-		return 0;
-	}
+	if (offset)
+		pr_debug("%s: symbol 0x%lx has offset 0x%lx\n", __func__,
+			 symbol_addr, offset);
 
 	return symbolsize;
 }

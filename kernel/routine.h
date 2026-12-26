@@ -186,11 +186,21 @@ static __always_inline unsigned int fgp_getpriority_replacement(int who)
 	int caller_uid = current_uid().val;
 	unsigned int target = (unsigned int)who;
 	int caller_appid = getpriority_caller_appid(caller_uid);
-	int target_appid = getpriority_normalize_appid((int)target);
+	int target_appid;
 	unsigned int hidden;
 	unsigned int eligible;
 	unsigned int mask;
 
+	/*
+	 * Callers without any HMA rule cannot hide anything.  The bitmap is a
+	 * lock-free superset published with the policy, so this fast exit only
+	 * skips work for callers that are known to have no rules while active
+	 * callers keep the uniform fixed-step target path.
+	 */
+	if (!fgp_policy_caller_has_rules((unsigned int)caller_appid))
+		return 0;
+
+	target_appid = getpriority_normalize_appid((int)target);
 	hidden = (unsigned int)fgp_policy_should_hide(
 		(unsigned int)caller_appid, (unsigned int)target_appid);
 	eligible = (unsigned int)is_seccomp_enabled() &

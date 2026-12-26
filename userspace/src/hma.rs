@@ -143,6 +143,22 @@ impl HmaRules {
         self.apps.values()
     }
 
+    /// The system-package flag is only consulted by an installed whitelist
+    /// entry that keeps its default `excludeSystemApps` behavior.  Stale scope
+    /// entries for uninstalled packages cannot produce policy rules.
+    pub fn needs_system_flags(&self, db: &crate::packages::PackageDb) -> bool {
+        self.apps.values().any(|app| {
+            app.use_whitelist
+                && app.exclude_system_apps
+                && app.name != MANAGER_PACKAGE
+                && !is_reserved(&app.name)
+                && db.find(&app.name).is_some_and(|pkg| {
+                    (crate::netlink::APP_UID_MIN..=crate::netlink::APP_UID_MAX)
+                        .contains(&pkg.appid)
+                })
+        })
+    }
+
     fn merge_preset_cache(&mut self, cache_root: &Value) {
         self.gms_connected.insert(ANYDESK.to_string());
         if let Some(cache) = cache_root.get("cache").and_then(Value::as_object) {

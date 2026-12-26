@@ -40,65 +40,18 @@ static void destroy_kprobe(struct kprobe **kp_ptr)
 
 static struct kprobe *kp_find_user = nullptr;
 
-static const char *const kp_helper_names[] = {
-	"__se_sys_getpriority",
-	"__do_sys_getpriority",
-	"__se_sys_setpriority",
-	"__do_sys_setpriority",
-	"__se_sys_ioprio_set",
-	"__do_sys_ioprio_set",
-	"__se_sys_ioprio_get",
-	"__do_sys_ioprio_get",
-};
-static uintptr_t kp_helper_addrs[countof(kp_helper_names)];
-static size_t kp_helper_widths[countof(kp_helper_names)];
-
-static void kp_resolve_helper_ranges(void)
-{
-	unsigned int i;
-
-	for (i = 0; i < countof(kp_helper_names); i++) {
-		uintptr_t addr = kallsyms_lookup_name(kp_helper_names[i]);
-		size_t width;
-
-		if (!addr)
-			continue;
-		width = get_ksym_size(addr);
-		if (!width)
-			continue;
-		kp_helper_addrs[i] = addr;
-		kp_helper_widths[i] = width;
-	}
-}
-
 /*
  * Return true when the find_user() caller is one of the hooked syscalls.
- * On arm64 the syscall entry wrapper may inline the syscall body, or the call
- * may live in the __se_/__do_ helper symbols; accept both. If no ranges were
- * resolved at all, keep the legacy global kprobe behavior.
+ * The raw hook resolver records every syscall wrapper/helper range it found
+ * (including LTO/CFI aliases).  If no ranges were resolved at all,
+ * keep the legacy global kprobe behavior.
  */
 static bool kp_syscall_caller(unsigned long lr)
 {
-	unsigned int i;
 	bool any = false;
+	bool hit = fgp_syscall_caller_range(lr, &any);
 
-	for (i = 0; i < HOOKED_SYSCALL_COUNT; i++) {
-		if (!raw_callsite_widths[i])
-			continue;
-		any = true;
-		if (lr >= raw_callsites[i] &&
-		    lr < raw_callsites[i] + raw_callsite_widths[i])
-			return true;
-	}
-	for (i = 0; i < countof(kp_helper_addrs); i++) {
-		if (!kp_helper_widths[i])
-			continue;
-		any = true;
-		if (lr >= kp_helper_addrs[i] &&
-		    lr < kp_helper_addrs[i] + kp_helper_widths[i])
-			return true;
-	}
-	return !any;
+	return hit || !any;
 }
 
 // struct user_struct *find_user(kuid_t uid)
@@ -116,7 +69,6 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 
 static __init int getpriority_kp_init(void)
 {
-	kp_resolve_helper_ranges();
 	kp_find_user = init_kprobe("find_user", (kprobe_pre_handler_t)kp_find_user_pre);
 	if (!kp_find_user)
 		return -EAGAIN;

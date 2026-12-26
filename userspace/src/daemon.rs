@@ -25,6 +25,7 @@ const PERIODIC: Duration = Duration::from_secs(30);
 const PERIODIC_MAX: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(150);
+const QUERY_FAILURE_LIMIT: u8 = 3;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -173,20 +174,43 @@ fn record_kernel_state(
     query: &dyn Fn() -> io::Result<PolicyState>,
     supported: &mut bool,
     observed: &mut Option<PolicyState>,
-) {
+) -> bool {
     if !*supported {
-        return;
+        return false;
     }
     match query() {
-        Ok(state) => *observed = Some(state),
+        Ok(state) => {
+            *observed = Some(state);
+            true
+        }
         Err(e) => {
             eprintln!("fgp-sync: kernel state query failed: {e}");
             if e.kind() == io::ErrorKind::Unsupported {
                 *supported = false;
+                *observed = None;
                 eprintln!("fgp-sync: falling back to periodic policy rewrite");
             }
-            *observed = None;
+            // Preserve the last known state on transient errors so the card
+            // does not flicker while the retry is pending.
+            false
         }
+    }
+}
+
+fn record_after_mutation(
+    query: &dyn Fn() -> io::Result<PolicyState>,
+    supported: &mut bool,
+    observed: &mut Option<PolicyState>,
+    query_failures: &mut u8,
+    observed_uncertain: &mut bool,
+) -> bool {
+    if record_kernel_state(query, supported, observed) {
+        *query_failures = 0;
+        *observed_uncertain = false;
+        true
+    } else {
+        *observed_uncertain = *supported;
+        false
     }
 }
 
@@ -278,9 +302,43 @@ impl NameTable {
 }
 
 impl PackageCache {
-    fn load(&mut self) -> Result<PackageDb, String> {
+    fn load_base(&mut self) -> Result<PackageDb, String> {
         let stamp = config::file_stamp(Path::new(config::PACKAGES_LIST));
-        self.load_with(stamp, packages::load)
+        if let Some(current) = &stamp {
+            if self.stamp.as_ref() == Some(current) {
+                if let Some(db) = &self.db {
+                    return Ok(db.clone());
+                }
+            }
+        }
+        match packages::load_base() {
+            Ok(db) => {
+                self.stamp = stamp;
+                self.db = Some(db.clone());
+                Ok(db)
+            }
+            Err(e) => {
+                self.stamp = None;
+                self.db = None;
+                Err(e)
+            }
+        }
+    }
+
+    fn load_for_rules(&mut self, rules: &crate::hma::HmaRules) -> Result<PackageDb, String> {
+        let db = self.load_base()?;
+        if !rules.needs_system_flags(&db) || db.has_system_flags() {
+            return Ok(db);
+        }
+        let Some(cached) = self.db.as_mut() else {
+            return Err("package cache unavailable".to_string());
+        };
+        if !cached.load_system_flags() {
+            self.stamp = None;
+            self.db = None;
+            return Err("cannot load system package flags".to_string());
+        }
+        Ok(cached.clone())
     }
 
     pub(crate) fn load_with(
@@ -554,6 +612,8 @@ fn run_loop(
     let mut reply_after_sync: Vec<String> = Vec::new();
     let mut query_supported = true;
     let mut observed: Option<PolicyState> = None;
+    let mut query_failures: u8 = 0;
+    let mut observed_uncertain = false;
     let mut display = Publisher::new(paths);
     let mut package_cache = PackageCache::default();
     let mut status = Status {
@@ -594,12 +654,19 @@ fn run_loop(
                                 Ok(()) => {
                                     paused_cleared = true;
                                     message = "policy cleared; management paused".to_string();
-                                    record_kernel_state(query, &mut query_supported, &mut observed);
+                                    record_after_mutation(
+                                        query,
+                                        &mut query_supported,
+                                        &mut observed,
+                                        &mut query_failures,
+                                        &mut observed_uncertain,
+                                    );
                                     set_status(paths, &mut status, "paused", &message, true);
                                 }
                                 Err(e) => {
                                     ok = false;
                                     observed = None;
+                                    observed_uncertain = false;
                                     message =
                                         format!("management paused, but clearing failed: {e}");
                                     set_status(paths, &mut status, "error", &message, true);
@@ -608,7 +675,11 @@ fn run_loop(
                             eprintln!("fgp-sync: {message}");
                             next_check = Instant::now()
                                 + if paused_cleared {
-                                    timings.periodic
+                                    if observed_uncertain && query_supported {
+                                        timings.retry
+                                    } else {
+                                        timings.periodic
+                                    }
                                 } else {
                                     timings.retry
                                 };
@@ -668,14 +739,26 @@ fn run_loop(
                         Ok(()) => {
                             paused_cleared = true;
                             failed = false;
-                            record_kernel_state(query, &mut query_supported, &mut observed);
+                            record_after_mutation(
+                                query,
+                                &mut query_supported,
+                                &mut observed,
+                                &mut query_failures,
+                                &mut observed_uncertain,
+                            );
                             idle_period = timings.periodic;
-                            next_check = Instant::now() + idle_period;
+                            next_check = Instant::now()
+                                + if observed_uncertain && query_supported {
+                                    timings.retry
+                                } else {
+                                    idle_period
+                                };
                             mark_paused(paths, &mut status);
                         }
                         Err(e) => {
                             failed = true;
                             observed = None;
+                            observed_uncertain = false;
                             idle_period = timings.periodic;
                             next_check = Instant::now() + timings.retry;
                             let message = format!("clearing while paused failed: {e}");
@@ -689,17 +772,25 @@ fn run_loop(
                             if state.count != 0 {
                                 match names.clear_tables(&backend) {
                                     Ok(()) => {
-                                        record_kernel_state(
+                                        record_after_mutation(
                                             query,
                                             &mut query_supported,
                                             &mut observed,
+                                            &mut query_failures,
+                                            &mut observed_uncertain,
                                         );
                                         idle_period = timings.periodic;
-                                        next_check = Instant::now() + idle_period;
+                                        next_check = Instant::now()
+                                            + if observed_uncertain && query_supported {
+                                                timings.retry
+                                            } else {
+                                                idle_period
+                                            };
                                         mark_paused(paths, &mut status);
                                     }
                                     Err(e) => {
                                         observed = None;
+                                        observed_uncertain = false;
                                         idle_period = timings.periodic;
                                         next_check = Instant::now() + timings.retry;
                                         let message = format!("clearing while paused failed: {e}");
@@ -709,6 +800,8 @@ fn run_loop(
                                 }
                             } else {
                                 observed = Some(state);
+                                observed_uncertain = false;
+                                query_failures = 0;
                                 if status.action == "error" {
                                     mark_paused(paths, &mut status);
                                 }
@@ -724,11 +817,56 @@ fn run_loop(
                             eprintln!("fgp-sync: kernel state query failed: {e}");
                             if e.kind() == io::ErrorKind::Unsupported {
                                 query_supported = false;
+                                observed = None;
+                                observed_uncertain = false;
+                                query_failures = 0;
                                 eprintln!("fgp-sync: falling back to periodic policy rewrite");
+                                idle_period = timings.periodic;
+                                next_check = Instant::now() + idle_period;
+                            } else {
+                                query_failures = query_failures.saturating_add(1);
+                                if query_failures < QUERY_FAILURE_LIMIT {
+                                    next_check = Instant::now() + timings.retry;
+                                } else {
+                                    query_failures = 0;
+                                    eprintln!(
+                                        "fgp-sync: kernel state query failed repeatedly; rewriting empty policy"
+                                    );
+                                    match names.clear_tables(&backend) {
+                                        Ok(()) => {
+                                            failed = false;
+                                            observed_uncertain = true;
+                                            if status.action == "error" {
+                                                mark_paused(paths, &mut status);
+                                            }
+                                            idle_period = next_idle_period(
+                                                idle_period,
+                                                timings.periodic,
+                                                timings.periodic_max,
+                                            );
+                                            next_check = Instant::now() + idle_period;
+                                        }
+                                        Err(e) => {
+                                            failed = true;
+                                            observed = None;
+                                            observed_uncertain = false;
+                                            idle_period = timings.periodic;
+                                            next_check = Instant::now() + timings.retry;
+                                            let message = format!(
+                                                "clearing while paused failed: {e}"
+                                            );
+                                            eprintln!("fgp-sync: {message}");
+                                            set_status(
+                                                paths,
+                                                &mut status,
+                                                "error",
+                                                &message,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            observed = None;
-                            idle_period = timings.periodic;
-                            next_check = Instant::now() + idle_period;
                         }
                     }
                 } else {
@@ -751,6 +889,7 @@ fn run_loop(
                         Err(e) => {
                             failed = true;
                             observed = None;
+                            observed_uncertain = false;
                             idle_period = timings.periodic;
                             next_check = Instant::now() + timings.retry;
                             let message = format!("clearing while paused failed: {e}");
@@ -790,7 +929,7 @@ fn run_loop(
             // policies can still be cleared and periodic stamp checks work.
             let stamp = current_stamp(roots);
             let result = sync_confirmed(&mut guard, &mut names, &backend, timings.confirm, || {
-                sync::resolve_with(roots, || package_cache.load())
+                sync::resolve_with_rules(roots, |rules| package_cache.load_for_rules(rules))
             });
             match result {
                 Ok(SyncOutcome {
@@ -845,7 +984,16 @@ fn run_loop(
                         ),
                     };
                     if mutated {
-                        record_kernel_state(query, &mut query_supported, &mut observed);
+                        record_after_mutation(
+                            query,
+                            &mut query_supported,
+                            &mut observed,
+                            &mut query_failures,
+                            &mut observed_uncertain,
+                        );
+                        if observed_uncertain && query_supported {
+                            next_check = Instant::now() + timings.retry;
+                        }
                     }
                     set_status(paths, &mut status, name, &message, false);
                     for id in reply_after_sync.drain(..) {
@@ -858,6 +1006,7 @@ fn run_loop(
                     idle_period = timings.periodic;
                     next_check = Instant::now() + timings.retry;
                     observed = None;
+                    observed_uncertain = false;
                     let message = e.to_string();
                     eprintln!("fgp-sync: sync failed, retrying: {message}");
                     set_status(paths, &mut status, "error", &message, false);
@@ -886,7 +1035,14 @@ fn run_loop(
                 match query() {
                     Ok(state) => {
                         let desired_len = guard.desired_len().unwrap_or(0);
-                        if observed == Some(state) && state.count as usize == desired_len {
+                        let matched =
+                            observed == Some(state) && state.count as usize == desired_len;
+                        let recovered =
+                            observed_uncertain && state.count as usize == desired_len;
+                        if matched || recovered {
+                            observed = Some(state);
+                            observed_uncertain = false;
+                            query_failures = 0;
                             failed = false;
                             // Keep checking quickly while waiting for the first
                             // HMA config to appear; otherwise back off while idle.
@@ -903,13 +1059,25 @@ fn run_loop(
                         } else {
                             match guard.reconcile(apply) {
                                 Ok(_) => {
-                                    record_kernel_state(query, &mut query_supported, &mut observed);
+                                    record_after_mutation(
+                                        query,
+                                        &mut query_supported,
+                                        &mut observed,
+                                        &mut query_failures,
+                                        &mut observed_uncertain,
+                                    );
                                     failed = false;
                                     idle_period = timings.periodic;
-                                    next_check = Instant::now() + idle_period;
+                                    next_check = Instant::now()
+                                        + if observed_uncertain && query_supported {
+                                            timings.retry
+                                        } else {
+                                            idle_period
+                                        };
                                 }
                                 Err(e) => {
                                     observed = None;
+                                    observed_uncertain = false;
                                     let message =
                                         format!("periodic reconcile failed, retrying: {e}");
                                     eprintln!("fgp-sync: {message}");
@@ -926,10 +1094,27 @@ fn run_loop(
                         eprintln!("fgp-sync: kernel state query failed: {e}");
                         if e.kind() == io::ErrorKind::Unsupported {
                             query_supported = false;
+                            observed = None;
+                            observed_uncertain = false;
+                            query_failures = 0;
                             eprintln!("fgp-sync: falling back to periodic policy rewrite");
+                            idle_period = timings.periodic;
+                        } else {
+                            query_failures = query_failures.saturating_add(1);
+                            if query_failures < QUERY_FAILURE_LIMIT {
+                                // Keep the last known state and retry the query
+                                // soon instead of re-uploading the whole table.
+                                next_check = Instant::now() + timings.retry;
+                                handled = true;
+                            } else {
+                                query_failures = 0;
+                                eprintln!(
+                                    "fgp-sync: kernel state query failed repeatedly; falling back to policy rewrite"
+                                );
+                                observed_uncertain = true;
+                                idle_period = timings.periodic;
+                            }
                         }
-                        observed = None;
-                        idle_period = timings.periodic;
                     }
                 }
             }
@@ -942,6 +1127,7 @@ fn run_loop(
                     }
                     Err(e) => {
                         observed = None;
+                        observed_uncertain = false;
                         let message = format!("periodic reconcile failed, retrying: {e}");
                         eprintln!("fgp-sync: {message}");
                         failed = true;

@@ -355,6 +355,71 @@ fn policy_build_sorts_dedupes_and_filters_uid_range() {
 }
 
 #[test]
+fn system_flags_are_only_requested_when_an_installed_whitelist_needs_them() {
+    let db = sample_db();
+    let blacklist = rules_from(
+        json!({"scope": {"com.caller.black": {"extraAppList": ["com.target.extra"]}}}),
+        None,
+    );
+    assert!(!blacklist.needs_system_flags(&db));
+    let whitelist = rules_from(
+        json!({"scope": {"com.caller.white": {"useWhitelist": true}}}),
+        None,
+    );
+    assert!(whitelist.needs_system_flags(&db));
+    let whitelist_all = rules_from(
+        json!({
+            "scope": {
+                "com.caller.white": {
+                    "useWhitelist": true,
+                    "excludeSystemApps": false
+                }
+            }
+        }),
+        None,
+    );
+    assert!(!whitelist_all.needs_system_flags(&db));
+    // A stale whitelist scope entry for an uninstalled package cannot emit
+    // any pair, so it must not force the system-package query.
+    let stale = rules_from(
+        json!({"scope": {"com.uninstalled.white": {"useWhitelist": true}}}),
+        None,
+    );
+    assert!(!stale.needs_system_flags(&db));
+
+    let fixture = Fixture::new("needs-system");
+    let root = fixture.0.join("misc");
+    fs::create_dir_all(&root).unwrap();
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.black":{"extraAppList":["com.target.extra"]}}}"#,
+    );
+    let seen = Cell::new(None);
+    let resolved = sync::resolve_with_rules(&[root.clone()], |rules| {
+        seen.set(Some(rules.needs_system_flags(&sample_db())));
+        Ok(sample_db())
+    })
+    .unwrap();
+    assert_eq!(seen.get(), Some(false));
+    assert_eq!(resolved.pairs.len(), 1);
+
+    let fixture = Fixture::new("needs-system-whitelist");
+    let root = fixture.0.join("misc");
+    fs::create_dir_all(&root).unwrap();
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.white":{"useWhitelist":true}}}"#,
+    );
+    let seen = Cell::new(None);
+    let _ = sync::resolve_with_rules(&[root], |rules| {
+        seen.set(Some(rules.needs_system_flags(&sample_db())));
+        Ok(sample_db())
+    })
+    .unwrap();
+    assert_eq!(seen.get(), Some(true));
+}
+
+#[test]
 fn package_database_parses_all_sources() {
     let mut db = PackageDb::new();
     let list = b"# comment line\n\
@@ -385,8 +450,10 @@ com.example.one 10456 0\n";
     assert!(cmd.parse_system_flags(b"package:com.cmd.a\r\npackage:com.unknown\n"));
     assert!(cmd.find("com.cmd.a").unwrap().system);
     assert!(!cmd.find("com.cmd.b").unwrap().system);
+    assert!(cmd.has_system_flags());
+    assert!(!PackageDb::new().has_system_flags());
     // Unrecognized system-package output is not accepted as success.
-    assert!(!cmd.parse_system_flags(b"nonempty unexpected stdout\n"));
+    assert!(!PackageDb::new().parse_system_flags(b"nonempty unexpected stdout\n"));
     assert!(!cmd.parse_system_flags(b"package:com.cmd.b\nnot a package line\n"));
     assert!(!cmd.find("com.cmd.b").unwrap().system);
     assert!(!cmd.parse_system_flags(b""));
@@ -1939,6 +2006,164 @@ mod device {
             .recv_timeout(Duration::from_secs(5))
             .expect("periodic discovery apply");
         assert_eq!(applied.len(), 1);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn package_loader_skips_system_flags_until_needed() {
+        let mut db = crate::packages::load_for(false).expect("package list");
+        assert!(db.len() > 0);
+        assert!(!db.has_system_flags());
+        assert!(db.load_system_flags());
+        assert!(db.has_system_flags());
+    }
+
+    #[test]
+    fn transient_query_failure_retries_without_policy_rewrite() {
+        use crate::daemon;
+        use crate::netlink::PolicyState;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        let dir = Fixture::new("query-retry");
+        let root = dir.0.join("misc");
+        let config_dir = root.join("hide_my_applist_test");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), r#"{"scope":{}}"#).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
+        let kernel = Arc::new(Mutex::new(PolicyState {
+            generation: 0,
+            count: 0,
+        }));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let roots = vec![root];
+        let paths_thread = paths.clone();
+        let stop_thread = stop.clone();
+        let kernel_apply = kernel.clone();
+        let kernel_query = kernel.clone();
+        let query_count = queries.clone();
+        let handle = std::thread::spawn(move || {
+            daemon::run_loop_for_test_with_query(
+                &roots,
+                &paths_thread,
+                &stop_thread,
+                move |pairs| {
+                    let mut state = kernel_apply.lock().unwrap();
+                    state.generation += 1;
+                    state.count = pairs.len() as u32;
+                    tx.send(pairs.to_vec())
+                        .map_err(|_| io::Error::other("closed"))?;
+                    Ok(())
+                },
+                move || {
+                    let call = query_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if call == 2 {
+                        return Err(io::Error::other("transient state query failure"));
+                    }
+                    Ok(*kernel_query.lock().unwrap())
+                },
+                Duration::from_millis(250),
+            )
+        });
+
+        let initial = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial clear");
+        assert!(initial.is_empty());
+        assert_eq!(kernel.lock().unwrap().generation, 1);
+
+        // The second query fails once.  The daemon must retry the query on
+        // its short retry interval instead of re-uploading the empty policy.
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(kernel.lock().unwrap().generation, 1);
+        assert!(queries.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn transient_query_after_clear_adopts_state_without_rewrite() {
+        use crate::daemon;
+        use crate::netlink::PolicyState;
+        use std::sync::atomic::AtomicBool as Flag;
+        use std::sync::Mutex;
+
+        let dir = Fixture::new("query-uncertain");
+        let root = dir.0.join("misc");
+        let config_dir = root.join("hide_my_applist_test");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join("config.json"), r#"{"scope":{}}"#).unwrap();
+        let module_dir = dir.0.join("module");
+        fs::create_dir_all(&module_dir).unwrap();
+        let paths = Paths::new(module_dir);
+        let kernel = Arc::new(Mutex::new(PolicyState {
+            generation: 0,
+            count: 0,
+        }));
+        let fail_next = Arc::new(Flag::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let roots = vec![root];
+        let paths_thread = paths.clone();
+        let stop_thread = stop.clone();
+        let kernel_apply = kernel.clone();
+        let kernel_query = kernel.clone();
+        let fail_query = fail_next.clone();
+        let handle = std::thread::spawn(move || {
+            daemon::run_loop_for_test_with_query(
+                &roots,
+                &paths_thread,
+                &stop_thread,
+                move |pairs| {
+                    let mut state = kernel_apply.lock().unwrap();
+                    state.generation += 1;
+                    state.count = pairs.len() as u32;
+                    tx.send(pairs.to_vec())
+                        .map_err(|_| io::Error::other("closed"))?;
+                    Ok(())
+                },
+                move || {
+                    if fail_query.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(io::Error::other("transient state query failure"));
+                    }
+                    Ok(*kernel_query.lock().unwrap())
+                },
+                Duration::from_millis(300),
+            )
+        });
+
+        let initial = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial clear");
+        assert!(initial.is_empty());
+        assert_eq!(kernel.lock().unwrap().generation, 1);
+
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        state::write_atomic(
+            &paths.request_for("c1"),
+            &state::render_request("c1", RequestCommand::Clear, state::now_ms()),
+        )
+        .unwrap();
+        let cleared = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("clear request apply");
+        assert!(cleared.is_empty());
+        assert_eq!(kernel.lock().unwrap().generation, 2);
+
+        // The follow-up state query failed once; the next retry should adopt
+        // the observed state instead of rewriting the same table again.
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(kernel.lock().unwrap().generation, 2);
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         handle.join().unwrap().unwrap();

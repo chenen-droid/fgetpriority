@@ -20,30 +20,24 @@
 #include <asm/patching.h>
 #endif
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0) || defined(MODULE)
-__weak s32 aarch64_get_branch_offset(u32 insn)
+/* Unsigned modular arithmetic avoids signed-overflow UB near the range edge. */
+static __always_inline uintptr_t arm64_branch_target(uintptr_t pc, u32 insn)
 {
-	// 26-bit signed relative jump offset
-	// FC, D, E, F, so 3
-	s32 imm26 = insn & 0x03FFFFFF;
+	long off = (long)(insn & 0x03FFFFFFu) << 2;
 
-	// in case of backward jumps
-	if (imm26 & 0x02000000)
-		imm26 |= 0xFC000000;
-
-	// 4-byte word count to byte delta
-	return imm26 * 4;
+	return pc + (uintptr_t)((off ^ (1L << 27)) - (1L << 27));
 }
-#endif
 
 /**
- * arm64_branch_patch(): hunt and patch all b or bl insn found within target
+ * arm64_branch_patch_ex(): hunt and patch all b or bl insn found within target
  *
  * @target_callsite: callsite on where to start scanning for (ptr / fn_ptr)
  * @target_width: how far to scan for (bytes / ptrdiff)
  * @symbol_addr: symbol being called to look for at the site (fn_ptr)
+ * @alt_symbol_addr: optional second call target (e.g. verified .cfi_jt stub)
  * @hook_addr: symbol to redirect "b symbol_addr" to (fn_ptr)
  * @type: branch type to look for. 1: b, 2: bl, 3: b or bl
+ * @patched_out: optional count of sites patched by this scan
  *
  * CONTEXT:
  * - do NOT call inside atomic context! (aarch64_insn_patch_text calls stop_machine)
@@ -56,13 +50,15 @@ __weak s32 aarch64_get_branch_offset(u32 insn)
  *   callsite succeeded; returns the patch error otherwise. On error, earlier
  *   callsites patched in this scan are left redirected and must be restored.
  * - preserves instruction type (e.g., 'BL' becomes a 'BL' to the hook, and 'B' becomes a 'B' to the hook).
- * 
+ *
  */
 #define BRANCH_TYPE_B		1
 #define BRANCH_TYPE_BL		2
 #define BRANCH_TYPE_B_OR_BL	3
-nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
+nodiscard static noinline int arm64_branch_patch_ex(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t alt_symbol_addr, uintptr_t hook_addr, uint8_t type, unsigned int *patched_out)
 {
+	if (patched_out)
+		*patched_out = 0;
 	if (!target_callsite || !symbol_addr || !hook_addr) {
 		pr_warn("%s: no callsite, symbol or hook addr specified!\n", __func__);
 		return -EINVAL;
@@ -117,11 +113,10 @@ start_scan:
 		return -EINVAL;
 	}
 
-	// signed
-	long offset = aarch64_get_branch_offset(raw_instruction);
-	uintptr_t calculated_destination = curr_addr + offset;
+	uintptr_t calculated_destination = arm64_branch_target(curr_addr, raw_instruction);
 
-	if (calculated_destination != symbol_addr)
+	if (calculated_destination != symbol_addr &&
+	    (!alt_symbol_addr || calculated_destination != alt_symbol_addr))
 		goto step_up;
 
 	pr_debug("%s: found call site at 0x%lx w/ .inst 0x%x\n", __func__, curr_addr, raw_instruction);
@@ -145,8 +140,11 @@ start_scan:
 
 	int res = aarch64_insn_patch_text(arr_addr, arr_insn, 1);
 	pr_debug("%s: patched callsite: 0x%lx ret: %d\n", __func__, curr_addr, res);
-	if (res)
+	if (res) {
+		if (patched_out)
+			*patched_out = patched;
 		return res;
+	}
 	patched++;
 
 step_up:
@@ -159,13 +157,23 @@ bail:
 		return -ENOENT;
 	}
 
+	if (patched_out)
+		*patched_out = patched;
 	if (patched > 1)
 		pr_debug("%s: patch count: %d\n", __func__, patched);
 	return 0;
 }
 
+nodiscard static noinline int arm64_branch_patch(uintptr_t target_callsite, ptrdiff_t target_width, uintptr_t symbol_addr, uintptr_t hook_addr, uint8_t type)
+{
+	return arm64_branch_patch_ex(target_callsite, target_width, symbol_addr, 0,
+				     hook_addr, type, NULL);
+}
+
 #define arm64_b_patch(tgt, width, symaddr, hookaddr)		arm64_branch_patch(tgt, width, symaddr, hookaddr, BRANCH_TYPE_B)
 #define arm64_bl_patch(tgt, width, symaddr, hookaddr)		arm64_branch_patch(tgt, width, symaddr, hookaddr, BRANCH_TYPE_BL)
 #define arm64_b_or_bl_patch(tgt, width, symaddr, hookaddr)	arm64_branch_patch(tgt, width, symaddr, hookaddr, BRANCH_TYPE_B_OR_BL)
+#define arm64_b_or_bl_patch_alt(tgt, width, symaddr, altaddr, hookaddr, patched) \
+	arm64_branch_patch_ex(tgt, width, symaddr, altaddr, hookaddr, BRANCH_TYPE_B_OR_BL, patched)
 
 #endif // __H_ARM64_BRANCH_PATCH
