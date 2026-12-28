@@ -14,6 +14,7 @@ enum {
 	FGP_ATTR_UNSPEC,
 	FGP_ATTR_BLOB,
 	FGP_ATTR_STATE,
+	FGP_ATTR_LAYOUT,
 	__FGP_ATTR_MAX,
 };
 #define FGP_ATTR_MAX (__FGP_ATTR_MAX - 1)
@@ -25,6 +26,7 @@ enum {
 	FGP_CMD_COMMIT,
 	FGP_CMD_GET_STATE,
 	FGP_CMD_SET_NAMES,
+	FGP_CMD_SET_LAYOUT,
 	__FGP_CMD_MAX,
 };
 #define FGP_CMD_MAX (__FGP_CMD_MAX - 1)
@@ -65,6 +67,21 @@ struct fgp_name_rec {
 	unsigned int appid;
 	unsigned short name_len;
 	unsigned short reserved;
+};
+
+/*
+ * FGP_CMD_SET_LAYOUT payload: byte offsets of the private struct fields the
+ * zero-width path guard reads.  They are resolved from /sys/kernel/btf/vmlinux
+ * by userspace because struct nameidata and struct dentry may be randomized.
+ * Offsets are absolute byte offsets from the start of the structure.
+ */
+#define FGP_LAYOUT_VERSION 1u
+
+struct fgp_layout {
+	unsigned int version;
+	unsigned int nameidata_dentry_off; /* nd->path.dentry */
+	unsigned int nameidata_flags_off;  /* nd->flags */
+	unsigned int dentry_parent_off;    /* dentry->d_parent */
 };
 
 #endif /* __FGP_POLICY_UAPI_H */

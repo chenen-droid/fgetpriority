@@ -357,6 +357,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "routine.h"
 #include "routine_raw.c"
 #include "routine_kp.c"
+#include "zwc.c"
 
 static int __init fgetpriority_init(void)
 {
@@ -382,13 +383,24 @@ static int __init fgetpriority_init(void)
 	pr_debug("init: ret: %d\n", ret);
 	if (!ret) {
 		fgp_tag_prime();
+		ret = fgp_zwc_init();
+		if (ret)
+			pr_warn("init: zero-width path guard unavailable: %d\n",
+				ret);
+		ret = 0;
 		goto done;
 	}
 
 	pr_warn("init: raw branch patching fail! falling back to kprobes!\n");
 	ret = getpriority_kp_init();
-	if (!ret)
+	if (!ret) {
+		ret = fgp_zwc_init();
+		if (ret)
+			pr_warn("init: zero-width path guard unavailable: %d\n",
+				ret);
+		ret = 0;
 		goto done;
+	}
 
 	pr_err("init: kp fallback failed! ret: %d\n", ret);
 #ifdef MODULE
@@ -427,6 +439,7 @@ static void __exit fgetpriority_exit(void)
 		pr_err("%s: hook cleanup incomplete: %d\n", __func__, r);
 
 	getpriority_kp_exit();
+	fgp_zwc_exit();
 	fgp_tag_enable(false);
 	fgp_policy_exit();
 	fgp_conflict_exit();

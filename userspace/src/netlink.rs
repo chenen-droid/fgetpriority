@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Generic netlink upload of the kernel policy table (wire format in
 //! kernel/fgp_policy_uapi.h).
+use crate::btf::Layout;
 use crate::policy::Pair;
 
 pub const APP_UID_MIN: u32 = 10000;
@@ -14,13 +15,16 @@ const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
 const FGP_ATTR_BLOB: u16 = 1;
 const FGP_ATTR_STATE: u16 = 2;
+const FGP_ATTR_LAYOUT: u16 = 3;
 const FGP_CMD_RESET: u8 = 1;
 const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 const FGP_CMD_GET_STATE: u8 = 4;
 const FGP_CMD_SET_NAMES: u8 = 5;
+const FGP_CMD_SET_LAYOUT: u8 = 6;
 const STATE_LEN: usize = 16;
+const LAYOUT_LEN: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyState {
@@ -93,7 +97,13 @@ fn encode_family_query(seq: u32) -> Vec<u8> {
     buf
 }
 
-fn encode_command(family: u16, cmd: u8, blob: Option<&[u8]>, seq: u32) -> Vec<u8> {
+fn encode_command_attr(
+    family: u16,
+    cmd: u8,
+    attr_type: u16,
+    blob: Option<&[u8]>,
+    seq: u32,
+) -> Vec<u8> {
     let attr_len = blob.map_or(0, |b| NLA_HDRLEN + b.len());
     let payload = GENL_HDRLEN + attr_len;
     let msg_len = NLMSG_HDRLEN + payload;
@@ -104,10 +114,23 @@ fn encode_command(family: u16, cmd: u8, blob: Option<&[u8]>, seq: u32) -> Vec<u8
     if let Some(blob) = blob {
         let attr = NLMSG_HDRLEN + GENL_HDRLEN;
         put_u16(&mut buf, attr, (NLA_HDRLEN + blob.len()) as u16);
-        put_u16(&mut buf, attr + 2, FGP_ATTR_BLOB);
+        put_u16(&mut buf, attr + 2, attr_type);
         buf[attr + NLA_HDRLEN..attr + NLA_HDRLEN + blob.len()].copy_from_slice(blob);
     }
     buf
+}
+
+fn encode_command(family: u16, cmd: u8, blob: Option<&[u8]>, seq: u32) -> Vec<u8> {
+    encode_command_attr(family, cmd, FGP_ATTR_BLOB, blob, seq)
+}
+
+fn encode_layout(layout: &Layout) -> Vec<u8> {
+    let mut out = Vec::with_capacity(LAYOUT_LEN);
+    out.extend_from_slice(&layout.version.to_ne_bytes());
+    out.extend_from_slice(&layout.nameidata_dentry_off.to_ne_bytes());
+    out.extend_from_slice(&layout.nameidata_flags_off.to_ne_bytes());
+    out.extend_from_slice(&layout.dentry_parent_off.to_ne_bytes());
+    out
 }
 
 fn parse_family_id(reply: &[u8]) -> Option<u16> {
@@ -292,6 +315,19 @@ pub fn submit_names(
     }
 }
 
+/// Layout offsets are optional on older kernels. Only cache a successful
+/// submission or a known unsupported operation.
+pub fn submit_layout(layout: &Layout, write: impl FnOnce(&Layout) -> std::io::Result<()>) -> bool {
+    match write(layout) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => true,
+        Err(e) => {
+            eprintln!("fgp-sync: kernel layout sync failed: {e}");
+            false
+        }
+    }
+}
+
 #[cfg(all(not(test), any(target_os = "linux", target_os = "android")))]
 mod socket {
     use super::*;
@@ -416,10 +452,11 @@ mod socket {
         sock: &Socket,
         family: u16,
         cmd: u8,
+        attr_type: u16,
         blob: Option<&[u8]>,
         seq: u32,
     ) -> io::Result<()> {
-        sock.send(&encode_command(family, cmd, blob, seq))?;
+        sock.send(&encode_command_attr(family, cmd, attr_type, blob, seq))?;
         let mut reply = [0u8; 8192];
         for _ in 0..32 {
             let n = sock.recv(&mut reply)?;
@@ -521,7 +558,13 @@ mod socket {
             Ok(())
         }
 
-        fn request(&mut self, cmd: u8, blob: Option<&[u8]>, context: &str) -> io::Result<()> {
+        fn request_attr(
+            &mut self,
+            cmd: u8,
+            attr_type: u16,
+            blob: Option<&[u8]>,
+            context: &str,
+        ) -> io::Result<()> {
             let seq = self.next_seq();
             let sock = self.sock.as_ref().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "netlink not connected")
@@ -532,7 +575,12 @@ mod socket {
                     "generic netlink family unknown",
                 )
             })?;
-            request(sock, family, cmd, blob, seq).map_err(|e| transport_error(context, e))
+            request(sock, family, cmd, attr_type, blob, seq)
+                .map_err(|e| transport_error(context, e))
+        }
+
+        fn request(&mut self, cmd: u8, blob: Option<&[u8]>, context: &str) -> io::Result<()> {
+            self.request_attr(cmd, FGP_ATTR_BLOB, blob, context)
         }
 
         fn retrying<T>(&mut self, mut op: impl FnMut(&mut Self) -> io::Result<T>) -> io::Result<T> {
@@ -577,6 +625,19 @@ mod socket {
             self.retrying(|client| {
                 client.connect()?;
                 client.request(FGP_CMD_SET_NAMES, Some(&data), "set names failed")
+            })
+        }
+
+        pub fn push_layout(&mut self, layout: &Layout) -> io::Result<()> {
+            let data = encode_layout(layout);
+            self.retrying(|client| {
+                client.connect()?;
+                client.request_attr(
+                    FGP_CMD_SET_LAYOUT,
+                    FGP_ATTR_LAYOUT,
+                    Some(&data),
+                    "set layout failed",
+                )
             })
         }
 
@@ -634,6 +695,10 @@ mod socket {
         Client::new().push_names(names)
     }
 
+    pub fn push_layout(layout: &Layout) -> io::Result<()> {
+        Client::new().push_layout(layout)
+    }
+
     pub fn query_state() -> io::Result<PolicyState> {
         Client::new().query_state()
     }
@@ -655,6 +720,9 @@ mod socket {
         pub fn push_policy(&mut self, _: &[Pair]) -> std::io::Result<()> {
             panic!("test reached live push_policy")
         }
+        pub fn push_layout(&mut self, _: &Layout) -> std::io::Result<()> {
+            panic!("test reached live push_layout")
+        }
         pub fn query_state(&mut self) -> std::io::Result<PolicyState> {
             panic!("test reached live query_state")
         }
@@ -665,13 +733,16 @@ mod socket {
     pub fn push_policy(_: &[Pair]) -> std::io::Result<()> {
         panic!("test reached live push_policy")
     }
+    pub fn push_layout(_: &Layout) -> std::io::Result<()> {
+        panic!("test reached live push_layout")
+    }
     pub fn query_state() -> std::io::Result<PolicyState> {
         panic!("test reached live query_state")
     }
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-pub use socket::{push_names, push_policy, query_state, Client};
+pub use socket::{push_layout, push_names, push_policy, query_state, Client};
 
 #[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {
@@ -691,6 +762,14 @@ pub fn push_policy(_pairs: &[Pair]) -> std::io::Result<()> {
 
 #[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn query_state() -> std::io::Result<PolicyState> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "generic netlink requires Linux or Android",
+    ))
+}
+
+#[cfg(not(any(test, target_os = "linux", target_os = "android")))]
+pub fn push_layout(_layout: &Layout) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "generic netlink requires Linux or Android",
@@ -823,6 +902,29 @@ mod tests {
         put_u32(&mut ack, 16, (-22i32) as u32);
         assert_eq!(parse_ack(&ack, 55), Some(-22));
         assert_eq!(parse_ack(&ack, 54), None);
+    }
+
+    #[test]
+    fn encodes_layout_command_with_layout_attribute() {
+        let layout = Layout {
+            version: 1,
+            nameidata_dentry_off: 0x18,
+            nameidata_flags_off: 0x38,
+            dentry_parent_off: 0x20,
+        };
+        let blob = encode_layout(&layout);
+        assert_eq!(blob.len(), LAYOUT_LEN);
+        assert_eq!(get_u32(&blob, 0), 1);
+        assert_eq!(get_u32(&blob, 4), 0x18);
+        assert_eq!(get_u32(&blob, 8), 0x38);
+        assert_eq!(get_u32(&blob, 12), 0x20);
+        let msg = encode_command_attr(0x42, FGP_CMD_SET_LAYOUT, FGP_ATTR_LAYOUT, Some(&blob), 102);
+        assert_eq!(msg[16], FGP_CMD_SET_LAYOUT);
+        assert_eq!(get_u16(&msg, 20) as usize, 4 + LAYOUT_LEN);
+        assert_eq!(get_u16(&msg, 22), FGP_ATTR_LAYOUT);
+        assert_eq!(&msg[24..40], &blob[..]);
+        assert_eq!(get_u32(&msg, 0), 40);
+        assert_eq!(msg.len(), 40);
     }
 
     #[test]

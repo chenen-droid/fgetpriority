@@ -569,7 +569,14 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
         }
     };
     let signals = install_signals()?;
-    let client = RefCell::new(netlink::Client::new());
+    let mut client = netlink::Client::new();
+    match crate::btf::load_layout() {
+        Ok(layout) => {
+            netlink::submit_layout(&layout, |layout| client.push_layout(layout));
+        }
+        Err(e) => eprintln!("fgp-sync: kernel layout unavailable: {e}"),
+    }
+    let client = RefCell::new(client);
     let result = run_loop(
         roots,
         paths,

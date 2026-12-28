@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+mod btf;
 mod config;
 mod control;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -112,6 +113,12 @@ fn print_dump(resolved: &Resolved) {
 }
 
 fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Result<()> {
+    match btf::load_layout() {
+        Ok(layout) => {
+            netlink::submit_layout(&layout, netlink::push_layout);
+        }
+        Err(e) => eprintln!("fgp-sync: kernel layout unavailable: {e}"),
+    }
     netlink::push_policy(pairs)?;
     netlink::submit_names(names, netlink::push_names);
     Ok(())

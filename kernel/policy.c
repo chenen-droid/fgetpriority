@@ -16,6 +16,7 @@
 #include <net/genetlink.h>
 
 #include "fgp_policy_uapi.h"
+#include "zwc.h"
 
 struct fgp_pair {
 	unsigned int caller;
@@ -450,12 +451,27 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 	return 0;
 }
 
+static int fgp_cmd_set_layout(struct sk_buff *skb, struct genl_info *info)
+{
+	const struct nlattr *attr;
+	struct fgp_layout layout;
+
+	if (fgp_genl_version_ok(info))
+		return -EPROTONOSUPPORT;
+	attr = info->attrs[FGP_ATTR_LAYOUT];
+	if (!attr || nla_len(attr) != sizeof(layout))
+		return -EINVAL;
+	memcpy(&layout, nla_data(attr), sizeof(layout));
+	return fgp_zwc_set_layout(&layout);
+}
+
 static const struct genl_ops fgp_genl_ops[] = {
 	{ .cmd = FGP_CMD_RESET, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_reset },
 	{ .cmd = FGP_CMD_CHUNK, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_chunk },
 	{ .cmd = FGP_CMD_COMMIT, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_commit },
 	{ .cmd = FGP_CMD_GET_STATE, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_get_state },
 	{ .cmd = FGP_CMD_SET_NAMES, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_names },
+	{ .cmd = FGP_CMD_SET_LAYOUT, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_layout },
 };
 
 static struct genl_family fgp_genl_family = {

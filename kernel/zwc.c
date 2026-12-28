@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Modified by chenen-droid, 2026 (fgetpriority-next fork). */
+/*
+ * Zero-width character path guard.
+ *
+ * Android's FUSE daemon compares paths with ASCII case folding while the
+ * kernel's casefold normalizes with NFDICF, which also removes
+ * Default_Ignorable_Code_Point characters.  A component such as
+ * "Android<U+200B>/data" therefore looks like an ordinary path to userspace
+ * but resolves to Android/data in the kernel, letting an untrusted app probe
+ * package existence under /storage/emulated/0/Android/data.
+ *
+ * The guard wraps link_path_walk(), the single path resolution entry shared
+ * by every path based syscall, and turns such lookups from untrusted app UIDs
+ * into -ENOENT before VFS/FUSE/BPF sees them.  The wrapper is installed by
+ * patching the three call sites in fs/namei.c; a kprobe on link_path_walk is
+ * used only when raw patching finds no call site.
+ */
+#include <asm/ptrace.h>
+#include <linux/dcache.h>
+#include <linux/err.h>
+#include <linux/fs.h>
+#include <linux/kprobes.h>
+#include <linux/namei.h>
+#include <linux/rcupdate.h>
+#include <linux/string.h>
+
+#include "zwc.h"
+
+#ifndef LOOKUP_IN_ROOT
+#define LOOKUP_IN_ROOT 0x100000
+#endif
+
+#define FGP_ZWC_PATH_MAX	4096u
+#define FGP_ZWC_MAX_COMPS	256u
+#define FGP_ZWC_MAX_BASE	128u
+#define FGP_ZWC_BASE_STEPS	256u
+
+#define FGP_ZWC_KIND_MASK	0x0fu
+#define FGP_ZWC_SUSPICIOUS	0x80u
+#define FGP_ZWC_KIND_OTHER	0u
+#define FGP_ZWC_KIND_ANDROID	1u
+#define FGP_ZWC_KIND_DATA	2u
+#define FGP_ZWC_KIND_OBB	3u
+#define FGP_ZWC_KIND_MEDIA	4u
+
+#ifndef FGP_ZWC_KPTR_MIN
+#define FGP_ZWC_KPTR_MIN	0xffff000000000000UL
+#endif
+
+/* Layout offsets are delivered from userspace after parsing vmlinux BTF. */
+static unsigned int fgp_zwc_nd_dentry_off;
+static unsigned int fgp_zwc_nd_flags_off;
+static unsigned int fgp_zwc_dentry_parent_off;
+static bool fgp_zwc_layout_ready;
+
+static struct fgp_raw_group raw_zwc_group;
+static struct kprobe *fgp_zwc_kp;
+
+struct fgp_zwc_parse {
+	unsigned char comps[FGP_ZWC_MAX_COMPS];
+	unsigned int n;
+	bool overflow;
+};
+
+static inline bool fgp_zwc_ptr_ok(const void *ptr)
+{
+	uintptr_t value = (uintptr_t)ptr;
+
+	return value >= (uintptr_t)FGP_ZWC_KPTR_MIN && !IS_ERR(ptr);
+}
+
+static inline void *fgp_zwc_read_ptr(const void *base, unsigned int off)
+{
+	void **slot = (void **)((char *)base + off);
+
+	return READ_ONCE(*slot);
+}
+
+static inline unsigned int fgp_zwc_read_u32(const void *base,
+					    unsigned int off)
+{
+	unsigned int *slot = (unsigned int *)((char *)base + off);
+
+	return READ_ONCE(*slot);
+}
+
+int fgp_zwc_set_layout(const struct fgp_layout *layout)
+{
+	if (!layout || layout->version != FGP_LAYOUT_VERSION)
+		return -EINVAL;
+	if ((layout->nameidata_dentry_off & 7u) ||
+	    layout->nameidata_dentry_off > 1024u)
+		return -EINVAL;
+	if ((layout->nameidata_flags_off & 3u) ||
+	    layout->nameidata_flags_off > 1024u)
+		return -EINVAL;
+	if ((layout->dentry_parent_off & 7u) ||
+	    layout->dentry_parent_off > 512u)
+		return -EINVAL;
+
+	if (READ_ONCE(fgp_zwc_layout_ready)) {
+		if (READ_ONCE(fgp_zwc_nd_dentry_off) !=
+			    layout->nameidata_dentry_off ||
+		    READ_ONCE(fgp_zwc_nd_flags_off) !=
+			    layout->nameidata_flags_off ||
+		    READ_ONCE(fgp_zwc_dentry_parent_off) !=
+			    layout->dentry_parent_off)
+			return -EBUSY;
+		return 0;
+	}
+
+	WRITE_ONCE(fgp_zwc_nd_dentry_off, layout->nameidata_dentry_off);
+	WRITE_ONCE(fgp_zwc_nd_flags_off, layout->nameidata_flags_off);
+	WRITE_ONCE(fgp_zwc_dentry_parent_off, layout->dentry_parent_off);
+	smp_wmb();
+	WRITE_ONCE(fgp_zwc_layout_ready, true);
+	pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u)\n",
+		layout->nameidata_dentry_off, layout->nameidata_flags_off,
+		layout->dentry_parent_off);
+	return 0;
+}
+
+static inline bool fgp_zwc_untrusted(void)
+{
+	int appid = getpriority_normalize_appid((int)current_uid().val);
+
+	return (appid >= MIN_APP_PROCESS_UID && appid <= MAX_APP_PROCESS_UID) ||
+	       (appid >= MIN_ISOLATED_PROCESS_UID &&
+		appid <= MAX_ISOLATED_PROCESS_UID);
+}
+
+/*
+ * Turn a path component into a compact descriptor.  The ASCII skeleton has
+ * every non-printable/non-ASCII byte removed; a match against Android/data
+ * directory names is only meaningful when the suspicious bit is set, which
+ * is also true for every zero-width or other Unicode insertion.
+ */
+static unsigned char fgp_zwc_classify(const char *s, unsigned int len)
+{
+	char skel[8];
+	unsigned int n = 0;
+	unsigned int i;
+	bool suspicious = false;
+	bool too_long = false;
+	unsigned char kind = FGP_ZWC_KIND_OTHER;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+
+		if (c < 0x20 || c > 0x7e) {
+			suspicious = true;
+			continue;
+		}
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+		if (n < sizeof(skel))
+			skel[n++] = (char)c;
+		else
+			too_long = true;
+	}
+
+	if (!too_long) {
+		if (n == 7 && memcmp(skel, "android", 7) == 0)
+			kind = FGP_ZWC_KIND_ANDROID;
+		else if (n == 4 && memcmp(skel, "data", 4) == 0)
+			kind = FGP_ZWC_KIND_DATA;
+		else if (n == 3 && memcmp(skel, "obb", 3) == 0)
+			kind = FGP_ZWC_KIND_OBB;
+		else if (n == 5 && memcmp(skel, "media", 5) == 0)
+			kind = FGP_ZWC_KIND_MEDIA;
+	}
+
+	return (unsigned char)(kind | (suspicious ? FGP_ZWC_SUSPICIOUS : 0));
+}
+
+static void fgp_zwc_push(struct fgp_zwc_parse *st, unsigned char enc)
+{
+	if (st->n >= FGP_ZWC_MAX_COMPS) {
+		st->overflow = true;
+		return;
+	}
+	st->comps[st->n++] = enc;
+}
+
+static void fgp_zwc_parse_str(struct fgp_zwc_parse *st, const char *s,
+			      unsigned int len)
+{
+	unsigned int i = 0;
+
+	while (i < len) {
+		unsigned int start, end, clen;
+
+		while (i < len && s[i] == '/')
+			i++;
+		if (i >= len)
+			break;
+		start = i;
+		while (i < len && s[i] != '/')
+			i++;
+		end = i;
+		clen = end - start;
+
+		if (clen == 1 && s[start] == '.')
+			continue;
+		if (clen == 2 && s[start] == '.' && s[start + 1] == '.') {
+			if (st->n)
+				st->n--;
+			continue;
+		}
+		fgp_zwc_push(st, fgp_zwc_classify(s + start, clen));
+	}
+}
+
+/*
+ * Collect base path components from a dentry chain into reverse order
+ * (leaf first).  The base dentry is walked under RCU; field offsets come
+ * from BTF so randomized struct layouts are safe.
+ */
+static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
+					 unsigned char *rev,
+					 unsigned int max, bool *overflow)
+{
+	struct dentry *cur = dentry;
+	unsigned int off = READ_ONCE(fgp_zwc_dentry_parent_off);
+	unsigned int count = 0;
+	unsigned int steps = 0;
+
+	while (fgp_zwc_ptr_ok(cur) && steps < FGP_ZWC_BASE_STEPS) {
+		struct name_snapshot snap;
+		struct dentry *parent;
+
+		steps++;
+		take_dentry_name_snapshot(&snap, cur);
+		if (snap.name.name && snap.name.len &&
+		    !(snap.name.len == 1 && snap.name.name[0] == '/')) {
+			if (count >= max) {
+				*overflow = true;
+				release_dentry_name_snapshot(&snap);
+				break;
+			}
+			rev[count++] =
+				fgp_zwc_classify(snap.name.name, snap.name.len);
+		}
+		release_dentry_name_snapshot(&snap);
+
+		parent = (struct dentry *)fgp_zwc_read_ptr(cur, off);
+		if (!fgp_zwc_ptr_ok(parent) || parent == cur)
+			break;
+		cur = parent;
+	}
+	if (steps >= FGP_ZWC_BASE_STEPS)
+		*overflow = true;
+	return count;
+}
+
+static bool fgp_zwc_seq_blocked(const struct fgp_zwc_parse *st)
+{
+	unsigned int i;
+
+	for (i = 0; i < st->n; i++) {
+		unsigned int kind, next_kind, last, j;
+
+		kind = st->comps[i] & FGP_ZWC_KIND_MASK;
+		if (kind != FGP_ZWC_KIND_ANDROID || i + 1 >= st->n)
+			continue;
+		next_kind = st->comps[i + 1] & FGP_ZWC_KIND_MASK;
+		if (next_kind != FGP_ZWC_KIND_DATA &&
+		    next_kind != FGP_ZWC_KIND_OBB &&
+		    next_kind != FGP_ZWC_KIND_MEDIA)
+			continue;
+
+		last = (i + 2 < st->n) ? i + 2 : i + 1;
+		for (j = i; j <= last; j++) {
+			if (st->comps[j] & FGP_ZWC_SUSPICIOUS)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool fgp_zwc_should_block(const char *name, void *nd)
+{
+	struct fgp_zwc_parse st;
+	unsigned int len;
+	bool suspicious = false;
+	bool ended = false;
+	bool use_base = false;
+
+	if (unlikely(!name || IS_ERR(name)))
+		return false;
+	if (!fgp_zwc_untrusted())
+		return false;
+
+	for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
+		unsigned char c = (unsigned char)name[len];
+
+		if (!c) {
+			ended = true;
+			break;
+		}
+		if (c < 0x20 || c > 0x7e)
+			suspicious = true;
+	}
+	if (!suspicious)
+		return false;
+	if (!ended)
+		return true;
+
+	st.n = 0;
+	st.overflow = false;
+
+	if (READ_ONCE(fgp_zwc_layout_ready) && nd && fgp_zwc_ptr_ok(nd)) {
+		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
+
+		use_base = name[0] != '/';
+		if (!use_base) {
+			unsigned int flags = fgp_zwc_read_u32(nd, flags_off);
+
+			if (flags & LOOKUP_IN_ROOT)
+				use_base = true;
+		}
+		if (use_base) {
+			unsigned int dentry_off =
+				READ_ONCE(fgp_zwc_nd_dentry_off);
+			struct dentry *base = (struct dentry *)
+				fgp_zwc_read_ptr(nd, dentry_off);
+
+			if (fgp_zwc_ptr_ok(base)) {
+				unsigned char rev[FGP_ZWC_MAX_BASE];
+				bool base_overflow = false;
+				unsigned int count;
+				int k;
+
+				count = fgp_zwc_collect_base(base, rev,
+							     FGP_ZWC_MAX_BASE,
+							     &base_overflow);
+				if (base_overflow)
+					st.overflow = true;
+				for (k = (int)count - 1; k >= 0; k--)
+					fgp_zwc_push(&st, rev[k]);
+			}
+		}
+	}
+
+	fgp_zwc_parse_str(&st, name, len);
+	if (st.overflow)
+		return true;
+	return fgp_zwc_seq_blocked(&st);
+}
+
+/*
+ * Raw branch hooked wrapper around link_path_walk().  The recursive call is
+ * patched at init time to the native link_path_walk(), mirroring
+ * gphook_find_user().
+ */
+KEEP_SYMBOL_NO_TAIL int fgp_hook_link_path_walk(const char *name, void *nd)
+{
+	int ret;
+
+	if (unlikely(fgp_zwc_should_block(name, nd))) {
+		asm volatile("" ::: "memory");
+		return -ENOENT;
+	}
+	ret = fgp_hook_link_path_walk(name, nd);
+	asm volatile("" : "+r"(ret));
+	return ret;
+}
+
+static noinline __nocfi int fgp_zwc_kp_stub(const char *name, void *nd)
+{
+	(void)name;
+	(void)nd;
+	return -ENOENT;
+}
+
+static int fgp_zwc_kp_pre_handler(struct kprobe *p, struct pt_regs *regs)
+{
+	const char *name = (const char *)regs->regs[0];
+	void *nd = (void *)regs->regs[1];
+
+	(void)p;
+	if (fgp_zwc_should_block(name, nd)) {
+		regs->pc = (unsigned long)fgp_zwc_kp_stub;
+#ifdef PSR_BTYPE_MASK
+		regs->pstate &= ~PSR_BTYPE_MASK;
+#endif
+		return 1;
+	}
+	return 0;
+}
+
+static int fgp_zwc_kprobe_init(uintptr_t addr)
+{
+	struct kprobe *kp;
+	int ret;
+
+	kp = kzalloc(sizeof(*kp), GFP_KERNEL);
+	if (!kp)
+		return -ENOMEM;
+	kp->pre_handler = fgp_zwc_kp_pre_handler;
+	kp->addr = (kprobe_opcode_t *)addr;
+	ret = register_kprobe(kp);
+	if (ret == -EINVAL) {
+		u32 insn;
+
+		if (!copy_from_kernel_nofault(&insn, (const void *)addr,
+					      sizeof(insn)) &&
+		    insn == FGP_HINT_BTI_C) {
+			kp->addr = (kprobe_opcode_t *)(addr + 4);
+			ret = register_kprobe(kp);
+		}
+	}
+	if (ret) {
+		kfree(kp);
+		return ret;
+	}
+	fgp_zwc_kp = kp;
+	return 0;
+}
+
+/*
+ * link_path_walk() is only called from these functions in fs/namei.c.  The
+ * extra names cover ThinLTO moving an inlined inner helper into its caller.
+ */
+static const char *const fgp_zwc_callers[] = {
+	"path_lookupat",
+	"path_parentat",
+	"path_openat",
+	"filename_lookup",
+	"filename_parentat",
+	"__filename_parentat",
+	"do_filp_open",
+	"do_tmpfile",
+	"do_o_path",
+};
+
+static int fgp_zwc_init(void)
+{
+	struct fgp_sym_info sym;
+	uintptr_t hook_p;
+	unsigned int i;
+	int ret;
+
+	ret = fgp_resolve_symbol("link_path_walk", &sym);
+	if (ret) {
+		pr_warn("zwc: link_path_walk unresolved (%d)\n", ret);
+		return ret;
+	}
+
+	hook_p = kernel_function_lookup(fgp_hook_link_path_walk);
+	if (!hook_p)
+		return -ENOENT;
+
+	ret = raw_patch_self_call(hook_p, sym.addr);
+	if (ret) {
+		pr_err("zwc: self patch failed: %d\n", ret);
+		return ret;
+	}
+
+	fgp_raw_group_init(&raw_zwc_group, sym.addr,
+			   fgp_lookup_cfi_jt("link_path_walk", sym.addr),
+			   hook_p);
+	for (i = 0; i < ARRAY_SIZE(fgp_zwc_callers); i++) {
+		unsigned int sites = 0;
+
+		ret = fgp_raw_patch_caller(&raw_zwc_group,
+					   fgp_zwc_callers[i], &sites);
+		if (ret == -ENOENT)
+			continue;
+		if (ret) {
+			pr_err("zwc: patching %s failed: %d\n",
+			       fgp_zwc_callers[i], ret);
+			fgp_raw_restore_group(&raw_zwc_group);
+			return ret;
+		}
+	}
+
+	if (raw_zwc_group.total_sites) {
+		pr_info("zwc: raw link_path_walk hook active (%u site(s))\n",
+			raw_zwc_group.total_sites);
+		return 0;
+	}
+
+	/* No raw call site: fall back to a kprobe on the function address. */
+	fgp_raw_group_init(&raw_zwc_group, 0, 0, 0);
+	ret = fgp_zwc_kprobe_init(sym.addr);
+	if (ret) {
+		pr_err("zwc: kprobe fallback failed: %d\n", ret);
+		return ret;
+	}
+	pr_warn("zwc: kprobe fallback active (higher per-lookup cost)\n");
+	return 0;
+}
+
+static void fgp_zwc_exit(void)
+{
+	int ret;
+
+	if (raw_zwc_group.total_sites) {
+		ret = fgp_raw_restore_group(&raw_zwc_group);
+		if (ret)
+			pr_err("zwc: hook restore incomplete: %d\n", ret);
+	}
+	if (fgp_zwc_kp) {
+		unregister_kprobe(fgp_zwc_kp);
+		synchronize_rcu();
+		kfree(fgp_zwc_kp);
+		fgp_zwc_kp = NULL;
+	}
+}
