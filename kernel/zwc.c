@@ -64,6 +64,9 @@ static bool fgp_zwc_layout_ready;
 
 static struct fgp_raw_group raw_zwc_group;
 static struct kprobe *fgp_zwc_kp;
+static void (*fgp_zwc_take_name_fn)(struct name_snapshot *snap,
+				    struct dentry *dentry);
+static void (*fgp_zwc_release_name_fn)(struct name_snapshot *snap);
 
 struct fgp_zwc_parse {
 	unsigned char comps[FGP_ZWC_MAX_COMPS];
@@ -233,24 +236,31 @@ static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
 	unsigned int off = READ_ONCE(fgp_zwc_dentry_parent_off);
 	unsigned int count = 0;
 	unsigned int steps = 0;
+	void (*take)(struct name_snapshot *, struct dentry *) =
+		READ_ONCE(fgp_zwc_take_name_fn);
+	void (*release)(struct name_snapshot *) =
+		READ_ONCE(fgp_zwc_release_name_fn);
+
+	if (!take || !release)
+		return 0;
 
 	while (fgp_zwc_ptr_ok(cur) && steps < FGP_ZWC_BASE_STEPS) {
 		struct name_snapshot snap;
 		struct dentry *parent;
 
 		steps++;
-		take_dentry_name_snapshot(&snap, cur);
+		take(&snap, cur);
 		if (snap.name.name && snap.name.len &&
 		    !(snap.name.len == 1 && snap.name.name[0] == '/')) {
 			if (count >= max) {
 				*overflow = true;
-				release_dentry_name_snapshot(&snap);
+				release(&snap);
 				break;
 			}
 			rev[count++] =
 				fgp_zwc_classify(snap.name.name, snap.name.len);
 		}
-		release_dentry_name_snapshot(&snap);
+		release(&snap);
 
 		parent = (struct dentry *)fgp_zwc_read_ptr(cur, off);
 		if (!fgp_zwc_ptr_ok(parent) || parent == cur)
@@ -455,6 +465,13 @@ static int fgp_zwc_init(void)
 		pr_warn("zwc: link_path_walk unresolved (%d)\n", ret);
 		return ret;
 	}
+
+	fgp_zwc_take_name_fn = (typeof(fgp_zwc_take_name_fn))
+		kallsyms_lookup_name("take_dentry_name_snapshot");
+	fgp_zwc_release_name_fn = (typeof(fgp_zwc_release_name_fn))
+		kallsyms_lookup_name("release_dentry_name_snapshot");
+	if (!fgp_zwc_take_name_fn || !fgp_zwc_release_name_fn)
+		pr_warn("zwc: dentry name snapshot unavailable; relative base checks disabled\n");
 
 	hook_p = kernel_function_lookup(fgp_hook_link_path_walk);
 	if (!hook_p)
