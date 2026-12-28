@@ -122,15 +122,19 @@ jobs:
         run: |
             set -euo pipefail
             VERSION="${{ steps.zip.outputs.VERSION }}"
-            PREV_TAG=$(git describe --tags --abbrev=0 --exclude="${VERSION}" HEAD^ 2>/dev/null || true)
-            RANGE="${PREV_TAG:+${PREV_TAG}..}HEAD"
-            {
-              echo "## ${VERSION}"
-              echo
-              git log --no-merges --invert-grep --grep='^chore(release): ' \
-                    --pretty=format:'- %s' "$RANGE"
-              echo
-            } > module/changelog.md
+            if [ -f release-notes.md ]; then
+              cp release-notes.md module/changelog.md
+            else
+              PREV_TAG=$(git describe --tags --abbrev=0 --exclude="${VERSION}" HEAD^ 2>/dev/null || true)
+              RANGE="${PREV_TAG:+${PREV_TAG}..}HEAD"
+              {
+                echo "## ${VERSION}"
+                echo
+                git log --no-merges --invert-grep --grep='^chore(release): ' \
+                      --pretty=format:'- %s' "$RANGE"
+                echo
+              } > module/changelog.md
+            fi
             cat module/changelog.md
 
       - name: Create update.json
@@ -159,7 +163,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           name: ${{ steps.zip.outputs.VERSION }}
           tag_name: ${{ steps.zip.outputs.VERSION }}
-          body: "${{ github.event.head_commit.message }}"
+          body_path: module/changelog.md
           files: |
             module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
 
