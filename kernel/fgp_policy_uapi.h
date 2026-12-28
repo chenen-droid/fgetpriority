@@ -58,6 +58,18 @@ struct fgp_state {
 };
 
 /*
+ * fgp_state.reserved flags for the zero-width path guard.  Older kernels
+ * leave reserved == 0, which reads as "unknown" on newer userspace.
+ */
+#define FGP_ZWC_LAYOUT_READY	0x1u
+#define FGP_ZWC_MODE_SHIFT	1u
+#define FGP_ZWC_MODE_MASK	(0x3u << FGP_ZWC_MODE_SHIFT)
+#define FGP_ZWC_MODE_UNKNOWN	0u
+#define FGP_ZWC_MODE_OFF	1u
+#define FGP_ZWC_MODE_RAW	2u
+#define FGP_ZWC_MODE_KPROBE	3u
+
+/*
  * FGP_CMD_SET_NAMES blob: a sequence of records
  *   struct fgp_name_rec { u32 appid; u16 name_len; u16 reserved; char name[]; }
  * used to map an isolated process's package name back to its owner appId.

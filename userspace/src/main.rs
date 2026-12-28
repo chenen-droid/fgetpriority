@@ -242,8 +242,11 @@ fn brief_status(paths: &Paths, kernel: Option<netlink::PolicyState>) -> String {
     if let Some(state) = kernel {
         writeln!(
             out,
-            "kernel_generation={}\nkernel_pairs={}",
-            state.generation, state.count
+            "kernel_generation={}\nkernel_pairs={}\nzwc_mode={}\nzwc_layout={}",
+            state.generation,
+            state.count,
+            state.zwc.mode.as_str(),
+            u8::from(state.zwc.layout_ready)
         )
         .unwrap();
     }
@@ -324,10 +327,21 @@ fn print_status(paths: &Paths) {
         Err(ResolveError::Other(message)) => println!("config_now: unavailable: {message}"),
     }
     match netlink::query_state() {
-        Ok(state) => println!(
-            "kernel_state: generation={} count={}",
-            state.generation, state.count
-        ),
+        Ok(state) => {
+            println!(
+                "kernel_state: generation={} count={}",
+                state.generation, state.count
+            );
+            println!(
+                "zero_width: {} (layout {})",
+                state.zwc.mode.as_str(),
+                if state.zwc.layout_ready {
+                    "ready"
+                } else {
+                    "missing"
+                }
+            );
+        }
         Err(e) => println!("kernel_state: unavailable ({e})"),
     }
 }

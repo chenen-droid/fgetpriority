@@ -340,7 +340,7 @@ static int fgp_cmd_get_state(struct sk_buff *skb, struct genl_info *info)
 	policy = rcu_access_pointer(fgp_active_policy);
 	state.generation = fgp_generation;
 	state.count = policy ? policy->count : 0;
-	state.reserved = 0;
+	state.reserved = fgp_zwc_state();
 	mutex_unlock(&fgp_policy_lock);
 
 	reply = genlmsg_new(nla_total_size(sizeof(state)), GFP_KERNEL);

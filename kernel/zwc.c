@@ -96,6 +96,21 @@ static inline unsigned int fgp_zwc_read_u32(const void *base,
 	return READ_ONCE(*slot);
 }
 
+unsigned int fgp_zwc_state(void)
+{
+	unsigned int mode;
+
+	if (READ_ONCE(raw_zwc_group.total_sites))
+		mode = FGP_ZWC_MODE_RAW;
+	else if (READ_ONCE(fgp_zwc_kp))
+		mode = FGP_ZWC_MODE_KPROBE;
+	else
+		mode = FGP_ZWC_MODE_OFF;
+
+	return (mode << FGP_ZWC_MODE_SHIFT) |
+	       (READ_ONCE(fgp_zwc_layout_ready) ? FGP_ZWC_LAYOUT_READY : 0u);
+}
+
 int fgp_zwc_set_layout(const struct fgp_layout *layout)
 {
 	if (!layout || layout->version != FGP_LAYOUT_VERSION)

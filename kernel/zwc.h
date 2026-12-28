@@ -8,3 +8,4 @@
 #include "fgp_policy_uapi.h"
 
 int fgp_zwc_set_layout(const struct fgp_layout *layout);
+unsigned int fgp_zwc_state(void);

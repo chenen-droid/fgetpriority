@@ -1138,9 +1138,13 @@ fn brief_status_keeps_live_observations_and_last_record_separate() {
         Some(netlink::PolicyState {
             generation: 7,
             count: 0,
+            zwc: netlink::ZwcState {
+                mode: netlink::ZwcMode::Raw,
+                layout_ready: true,
+            },
         }),
     );
-    assert!(out.contains("paused=1\nkernel_available=1\nkernel_generation=7\nkernel_pairs=0\n"));
+    assert!(out.contains("paused=1\nkernel_available=1\nkernel_generation=7\nkernel_pairs=0\nzwc_mode=raw\nzwc_layout=1\n"));
     assert!(
         out.contains("last_action=applied\nlast_update_unix=1234\nlast_apps=4\nlast_pairs=99\n")
     );
@@ -1783,6 +1787,7 @@ mod device {
         let kernel = Arc::new(Mutex::new(PolicyState {
             generation: 0,
             count: 0,
+            zwc: Default::default(),
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1818,7 +1823,8 @@ mod device {
             *kernel.lock().unwrap(),
             PolicyState {
                 generation: 1,
-                count: 0
+                count: 0,
+                zwc: Default::default(),
             }
         );
         // Multiple periods pass without a rewrite while state is unchanged.
@@ -1827,13 +1833,15 @@ mod device {
             *kernel.lock().unwrap(),
             PolicyState {
                 generation: 1,
-                count: 0
+                count: 0,
+                zwc: Default::default(),
             }
         );
         // Simulate an external commit: generation and count both change.
         *kernel.lock().unwrap() = PolicyState {
             generation: 2,
             count: 5,
+            zwc: Default::default(),
         };
         let repaired = rx
             .recv_timeout(Duration::from_secs(3))
@@ -1843,7 +1851,8 @@ mod device {
             *kernel.lock().unwrap(),
             PolicyState {
                 generation: 3,
-                count: 0
+                count: 0,
+                zwc: Default::default(),
             }
         );
 
@@ -1862,6 +1871,7 @@ mod device {
         *kernel.lock().unwrap() = PolicyState {
             generation: current.generation + 1,
             count: 3,
+            zwc: Default::default(),
         };
         let paused_repair = rx
             .recv_timeout(Duration::from_secs(3))
@@ -1966,6 +1976,7 @@ mod device {
         let kernel = Arc::new(Mutex::new(PolicyState {
             generation: 0,
             count: 0,
+            zwc: Default::default(),
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2039,6 +2050,7 @@ mod device {
         let kernel = Arc::new(Mutex::new(PolicyState {
             generation: 0,
             count: 0,
+            zwc: Default::default(),
         }));
         let queries = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
@@ -2108,6 +2120,7 @@ mod device {
         let kernel = Arc::new(Mutex::new(PolicyState {
             generation: 0,
             count: 0,
+            zwc: Default::default(),
         }));
         let fail_next = Arc::new(Flag::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();

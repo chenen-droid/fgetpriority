@@ -24,12 +24,62 @@ const FGP_CMD_GET_STATE: u8 = 4;
 const FGP_CMD_SET_NAMES: u8 = 5;
 const FGP_CMD_SET_LAYOUT: u8 = 6;
 const STATE_LEN: usize = 16;
+const ZWC_LAYOUT_READY: u32 = 1;
+const ZWC_MODE_SHIFT: u32 = 1;
+const ZWC_MODE_OFF: u32 = 1;
+const ZWC_MODE_RAW: u32 = 2;
+const ZWC_MODE_KPROBE: u32 = 3;
 const LAYOUT_LEN: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZwcMode {
+    #[default]
+    Unknown,
+    Off,
+    Raw,
+    Kprobe,
+}
+
+impl ZwcMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Off => "off",
+            Self::Raw => "raw",
+            Self::Kprobe => "kprobe",
+        }
+    }
+
+    fn from_reserved(value: u32) -> Self {
+        match (value >> ZWC_MODE_SHIFT) & 0x3 {
+            ZWC_MODE_OFF => Self::Off,
+            ZWC_MODE_RAW => Self::Raw,
+            ZWC_MODE_KPROBE => Self::Kprobe,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZwcState {
+    pub mode: ZwcMode,
+    pub layout_ready: bool,
+}
+
+impl ZwcState {
+    fn from_reserved(value: u32) -> Self {
+        Self {
+            mode: ZwcMode::from_reserved(value),
+            layout_ready: value & ZWC_LAYOUT_READY != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyState {
     pub generation: u64,
     pub count: u32,
+    pub zwc: ZwcState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,7 +280,12 @@ fn parse_state_reply(reply: &[u8], family: u16, seq: u32) -> Result<Option<Polic
                     let data = &rem[attr + NLA_HDRLEN..attr + NLA_HDRLEN + STATE_LEN];
                     let generation = u64::from_ne_bytes(data[0..8].try_into().unwrap());
                     let count = u32::from_ne_bytes(data[8..12].try_into().unwrap());
-                    return Ok(Some(PolicyState { generation, count }));
+                    let reserved = u32::from_ne_bytes(data[12..16].try_into().unwrap());
+                    return Ok(Some(PolicyState {
+                        generation,
+                        count,
+                        zwc: ZwcState::from_reserved(reserved),
+                    }));
                 }
                 let step = align4(attr_len);
                 if attr + step > len {
@@ -866,11 +921,37 @@ mod tests {
         put_u16(&mut reply, 22, FGP_ATTR_STATE);
         reply[24..32].copy_from_slice(&9u64.to_ne_bytes());
         reply[32..36].copy_from_slice(&187u32.to_ne_bytes());
+        reply[36..40].copy_from_slice(&5u32.to_ne_bytes());
         assert_eq!(
             parse_state_reply(&reply, 0x42, 7),
             Ok(Some(PolicyState {
                 generation: 9,
-                count: 187
+                count: 187,
+                zwc: ZwcState {
+                    mode: ZwcMode::Raw,
+                    layout_ready: true,
+                },
+            }))
+        );
+        reply[36..40].copy_from_slice(&0u32.to_ne_bytes());
+        assert_eq!(
+            parse_state_reply(&reply, 0x42, 7),
+            Ok(Some(PolicyState {
+                generation: 9,
+                count: 187,
+                zwc: ZwcState::default(),
+            }))
+        );
+        reply[36..40].copy_from_slice(&((ZWC_MODE_KPROBE << ZWC_MODE_SHIFT) as u32).to_ne_bytes());
+        assert_eq!(
+            parse_state_reply(&reply, 0x42, 7),
+            Ok(Some(PolicyState {
+                generation: 9,
+                count: 187,
+                zwc: ZwcState {
+                    mode: ZwcMode::Kprobe,
+                    layout_ready: false,
+                },
             }))
         );
         assert_eq!(parse_state_reply(&reply, 0x42, 8), Ok(None));

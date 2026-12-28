@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Project a completed daemon observation onto the module card. No polling,
 //! config parsing, or transport queries belong here.
-use crate::netlink::PolicyState;
+use crate::netlink::{PolicyState, ZwcMode, ZwcState};
 use crate::state::Status;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ enum Sync {
 pub struct Card {
     verified: bool,
     sync: Sync,
+    zwc: ZwcState,
 }
 
 impl Card {
@@ -50,6 +51,7 @@ impl Card {
         Self {
             verified: observed.is_some(),
             sync,
+            zwc: observed.map(|state| state.zwc).unwrap_or_default(),
         }
     }
 
@@ -57,29 +59,49 @@ impl Card {
         Self {
             verified: false,
             sync: Sync::Stopped,
+            zwc: ZwcState::default(),
         }
+    }
+
+    fn zwc_badge(self, zh: bool) -> Option<&'static str> {
+        let (zh_badge, en_badge) = match self.zwc.mode {
+            ZwcMode::Unknown => return None,
+            ZwcMode::Raw if self.zwc.layout_ready => ("✅零宽", "✅Zero-width"),
+            ZwcMode::Raw | ZwcMode::Kprobe => ("⚠️零宽", "⚠️Zero-width"),
+            ZwcMode::Off => ("❌零宽", "❌Zero-width"),
+        };
+        Some(if zh { zh_badge } else { en_badge })
     }
 
     fn render(self, zh: bool, multiline: bool) -> String {
         let kernel = if self.verified { "✅" } else { "⚠️" };
+        let zwc = self.zwc_badge(zh);
         let (icon, cn, en) = match self.sync {
             Sync::Ready { apps, pairs } => {
                 // Keep counts together on narrow cards. A module.prop value
                 // must stay on a single physical line.
                 let sep = if multiline { "\n" } else { " | " };
                 return if zh {
-                    let summary = if self.verified {
-                        "✅内核 · ✅同步"
+                    let mut summary = if self.verified {
+                        "✅内核 · ✅同步".to_string()
                     } else {
-                        "⚠️内核未核验 · ✅已提交"
+                        "⚠️内核未核验 · ✅已提交".to_string()
                     };
+                    if let Some(badge) = zwc {
+                        summary.push_str(" · ");
+                        summary.push_str(badge);
+                    }
                     format!("[{summary}] HMA-OSS{sep}{apps} 个应用 · {pairs} 对规则")
                 } else {
-                    let summary = if self.verified {
-                        "✅Kernel · ✅Sync"
+                    let mut summary = if self.verified {
+                        "✅Kernel · ✅Sync".to_string()
                     } else {
-                        "⚠️Unverified · ✅Submitted"
+                        "⚠️Unverified · ✅Submitted".to_string()
                     };
+                    if let Some(badge) = zwc {
+                        summary.push_str(" · ");
+                        summary.push_str(badge);
+                    }
                     let a = if apps == 1 { "app" } else { "apps" };
                     let p = if pairs == 1 { "pair" } else { "pairs" };
                     format!("[{summary}] HMA-OSS{sep}{apps} {a} · {pairs} {p}")
@@ -102,10 +124,19 @@ impl Card {
             Sync::Mismatch => ("⚠️", "内核规则数不匹配", "Kernel rule count mismatch"),
             Sync::Stopped => ("❌", "同步服务已停止", "Sync service stopped"),
         };
-        if zh {
-            format!("[{kernel}内核 · {icon}同步] {cn}")
+        let summary = if zh {
+            format!("{kernel}内核 · {icon}同步")
         } else {
-            format!("[{kernel}Kernel · {icon}Sync] {en}")
+            format!("{kernel}Kernel · {icon}Sync")
+        };
+        let summary = match zwc {
+            Some(badge) => format!("{summary} · {badge}"),
+            None => summary,
+        };
+        if zh {
+            format!("[{summary}] {cn}")
+        } else {
+            format!("[{summary}] {en}")
         }
     }
 }
@@ -224,6 +255,7 @@ mod tests {
         Some(PolicyState {
             generation: 7,
             count,
+            zwc: Default::default(),
         })
     }
 
@@ -326,6 +358,50 @@ mod tests {
     }
 
     #[test]
+    fn card_shows_zero_width_guard_state() {
+        let status = active();
+        let state = |mode, layout_ready| {
+            Some(PolicyState {
+                generation: 7,
+                count: 187,
+                zwc: ZwcState { mode, layout_ready },
+            })
+        };
+        let raw = Card::snapshot(&status, true, state(ZwcMode::Raw, true));
+        assert_eq!(
+            raw.render(true, false),
+            "[✅内核 · ✅同步 · ✅零宽] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        assert_eq!(
+            raw.render(false, false),
+            "[✅Kernel · ✅Sync · ✅Zero-width] HMA-OSS | 6 apps · 187 pairs"
+        );
+        assert_eq!(
+            raw.render(true, true),
+            "[✅内核 · ✅同步 · ✅零宽] HMA-OSS\n6 个应用 · 187 对规则"
+        );
+        for (mode, layout_ready) in [
+            (ZwcMode::Raw, false),
+            (ZwcMode::Kprobe, true),
+            (ZwcMode::Kprobe, false),
+        ] {
+            let card = Card::snapshot(&status, true, state(mode, layout_ready));
+            assert!(card
+                .render(true, false)
+                .contains("[✅内核 · ✅同步 · ⚠️零宽]"));
+            assert!(card
+                .render(false, false)
+                .contains("[✅Kernel · ✅Sync · ⚠️Zero-width]"));
+        }
+        let off = Card::snapshot(&status, true, state(ZwcMode::Off, false));
+        assert!(off
+            .render(true, false)
+            .contains("[✅内核 · ✅同步 · ❌零宽]"));
+        let unknown = Card::snapshot(&status, true, state(ZwcMode::Unknown, false));
+        assert!(!unknown.render(true, false).contains("零宽"));
+    }
+
+    #[test]
     fn unchanged_cards_never_publish_and_failed_writes_back_off() {
         let mut cache = Cache::default();
         let mut status = active();
@@ -336,6 +412,7 @@ mod tests {
             let state = PolicyState {
                 generation,
                 count: 187,
+                zwc: Default::default(),
             };
             let card = Card::snapshot(&status, true, Some(state));
             cache.update(card, || panic!("idle update"));

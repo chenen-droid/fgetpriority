@@ -32,7 +32,7 @@ if ! result=$("$MODDIR/bin/fgp-sync" --status-brief); then
 fi
 
 # These fields are data, never shell statements.
-daemon= pid= paused= kernel= gen= count= apps= pairs= updated= action= message= reason=
+daemon= pid= paused= kernel= gen= count= apps= pairs= updated= action= message= reason= zwc_mode= zwc_layout=
 while IFS='=' read -r key value; do
 	case "$key" in
 		daemon_running) daemon=$value ;;
@@ -41,6 +41,8 @@ while IFS='=' read -r key value; do
 		kernel_available) kernel=$value ;;
 		kernel_generation) gen=$value ;;
 		kernel_pairs) count=$value ;;
+		zwc_mode) zwc_mode=$value ;;
+		zwc_layout) zwc_layout=$value ;;
 		last_apps) apps=$value ;;
 		last_pairs) pairs=$value ;;
 		last_update_unix) updated=$value ;;
@@ -66,6 +68,20 @@ if [ "$kernel" = 1 ]; then
 else
 	fgp_text '⚠️ 无法查询内核状态' '⚠️ Kernel state unavailable'
 fi
+case "$zwc_mode" in
+	raw)
+		if [ "$zwc_layout" = 1 ]; then
+			fgp_text '✅ 零宽  热补丁模式' '✅ Zero-width  Raw hook'
+		else
+			fgp_text '⚠️ 零宽  热补丁模式（布局未就绪，仅绝对路径）' '⚠️ Zero-width  Raw hook (layout missing, absolute paths only)'
+		fi ;;
+	kprobe)
+		fgp_text '⚠️ 零宽  兼容模式（kprobe，路径查找开销较高）' '⚠️ Zero-width  Kprobe fallback (higher lookup cost)' ;;
+	off)
+		fgp_text '❌ 零宽  未启用' '❌ Zero-width  Disabled' ;;
+	unknown)
+		fgp_text '⚠️ 零宽  旧内核不支持或状态未知' '⚠️ Zero-width  Unsupported by kernel or unknown' ;;
+esac
 
 printf '\n'
 fgp_text '【HMA-OSS 最近同步记录】' '[Last HMA-OSS sync event]'
