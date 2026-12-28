@@ -31,6 +31,14 @@
 #define LOOKUP_IN_ROOT 0x100000
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__)
+#define FGP_ZWC_KEEP_SYMBOL __attribute__((used)) noinline \
+	__attribute__((optimize("no-optimize-sibling-calls")))
+#else
+#define FGP_ZWC_KEEP_SYMBOL __attribute__((used)) noinline \
+	__attribute__((disable_tail_calls))
+#endif
+
 #define FGP_ZWC_PATH_MAX	4096u
 #define FGP_ZWC_MAX_COMPS	256u
 #define FGP_ZWC_MAX_BASE	128u
@@ -354,7 +362,7 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
  * patched at init time to the native link_path_walk(), mirroring
  * gphook_find_user().
  */
-KEEP_SYMBOL_NO_TAIL int fgp_hook_link_path_walk(const char *name, void *nd)
+FGP_ZWC_KEEP_SYMBOL int fgp_hook_link_path_walk(const char *name, void *nd)
 {
 	int ret;
 
