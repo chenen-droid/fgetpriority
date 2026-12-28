@@ -72,6 +72,7 @@ struct fgp_zwc_parse {
 	unsigned char comps[FGP_ZWC_MAX_COMPS];
 	unsigned int n;
 	bool overflow;
+	bool blocked;
 };
 
 static inline bool fgp_zwc_ptr_ok(const void *ptr)
@@ -204,13 +205,43 @@ static unsigned char fgp_zwc_classify(const char *s, unsigned int len)
 	return (unsigned char)(kind | (suspicious ? FGP_ZWC_SUSPICIOUS : 0));
 }
 
+static bool fgp_zwc_dir_kind(unsigned int kind)
+{
+	return kind == FGP_ZWC_KIND_DATA || kind == FGP_ZWC_KIND_OBB ||
+	       kind == FGP_ZWC_KIND_MEDIA;
+}
+
 static void fgp_zwc_push(struct fgp_zwc_parse *st, unsigned char enc)
 {
+	unsigned int idx, kind, prev_kind;
+
 	if (st->n >= FGP_ZWC_MAX_COMPS) {
 		st->overflow = true;
 		return;
 	}
-	st->comps[st->n++] = enc;
+	idx = st->n++;
+	st->comps[idx] = enc;
+	if (st->blocked)
+		return;
+
+	kind = enc & FGP_ZWC_KIND_MASK;
+	if (idx >= 1) {
+		prev_kind = st->comps[idx - 1] & FGP_ZWC_KIND_MASK;
+		if (prev_kind == FGP_ZWC_KIND_ANDROID && fgp_zwc_dir_kind(kind) &&
+		    ((st->comps[idx - 1] | enc) & FGP_ZWC_SUSPICIOUS)) {
+			st->blocked = true;
+			return;
+		}
+	}
+	if (idx >= 2) {
+		prev_kind = st->comps[idx - 1] & FGP_ZWC_KIND_MASK;
+		if ((st->comps[idx - 2] & FGP_ZWC_KIND_MASK) ==
+			    FGP_ZWC_KIND_ANDROID &&
+		    fgp_zwc_dir_kind(prev_kind) &&
+		    ((st->comps[idx - 2] | st->comps[idx - 1] | enc) &
+		     FGP_ZWC_SUSPICIOUS))
+			st->blocked = true;
+	}
 }
 
 static void fgp_zwc_parse_str(struct fgp_zwc_parse *st, const char *s,
@@ -304,9 +335,7 @@ static bool fgp_zwc_seq_blocked(const struct fgp_zwc_parse *st)
 		if (kind != FGP_ZWC_KIND_ANDROID || i + 1 >= st->n)
 			continue;
 		next_kind = st->comps[i + 1] & FGP_ZWC_KIND_MASK;
-		if (next_kind != FGP_ZWC_KIND_DATA &&
-		    next_kind != FGP_ZWC_KIND_OBB &&
-		    next_kind != FGP_ZWC_KIND_MEDIA)
+		if (!fgp_zwc_dir_kind(next_kind))
 			continue;
 
 		last = (i + 2 < st->n) ? i + 2 : i + 1;
@@ -348,6 +377,7 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 
 	st.n = 0;
 	st.overflow = false;
+	st.blocked = false;
 
 	if (READ_ONCE(fgp_zwc_layout_ready) && nd && fgp_zwc_ptr_ok(nd)) {
 		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
@@ -383,7 +413,7 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 	}
 
 	fgp_zwc_parse_str(&st, name, len);
-	if (st.overflow)
+	if (st.overflow || st.blocked)
 		return true;
 	return fgp_zwc_seq_blocked(&st);
 }
