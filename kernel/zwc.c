@@ -263,6 +263,7 @@ static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
 	if (!take || !release)
 		return 0;
 
+	rcu_read_lock();
 	while (fgp_zwc_ptr_ok(cur) && steps < FGP_ZWC_BASE_STEPS) {
 		struct name_snapshot snap;
 		struct dentry *parent;
@@ -286,6 +287,7 @@ static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
 			break;
 		cur = parent;
 	}
+	rcu_read_unlock();
 	if (steps >= FGP_ZWC_BASE_STEPS)
 		*overflow = true;
 	return count;
