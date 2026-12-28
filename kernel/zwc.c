@@ -99,6 +99,7 @@ static inline unsigned int fgp_zwc_read_u32(const void *base,
 unsigned int fgp_zwc_state(void)
 {
 	unsigned int mode;
+	bool base_ready;
 
 	if (READ_ONCE(raw_zwc_group.total_sites))
 		mode = FGP_ZWC_MODE_RAW;
@@ -107,8 +108,11 @@ unsigned int fgp_zwc_state(void)
 	else
 		mode = FGP_ZWC_MODE_OFF;
 
+	base_ready = READ_ONCE(fgp_zwc_layout_ready) &&
+		     READ_ONCE(fgp_zwc_take_name_fn) &&
+		     READ_ONCE(fgp_zwc_release_name_fn);
 	return (mode << FGP_ZWC_MODE_SHIFT) |
-	       (READ_ONCE(fgp_zwc_layout_ready) ? FGP_ZWC_LAYOUT_READY : 0u);
+	       (base_ready ? FGP_ZWC_LAYOUT_READY : 0u);
 }
 
 int fgp_zwc_set_layout(const struct fgp_layout *layout)

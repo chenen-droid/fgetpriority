@@ -60,6 +60,8 @@ struct fgp_state {
 /*
  * fgp_state.reserved flags for the zero-width path guard.  Older kernels
  * leave reserved == 0, which reads as "unknown" on newer userspace.
+ * FGP_ZWC_LAYOUT_READY means both the BTF layout and the dentry snapshot
+ * helpers are available, i.e. relative base-path checks are active.
  */
 #define FGP_ZWC_LAYOUT_READY	0x1u
 #define FGP_ZWC_MODE_SHIFT	1u
