@@ -1,4 +1,4 @@
-## v0.0.14
+## v0.0.15
 
 ### 中文更新日志
 
@@ -6,6 +6,7 @@
 
 - 内核：当内核未启用 RANDSTRUCT 且缺少 `/sys/kernel/btf/vmlinux` 时，自动使用编译期计算的天然布局偏移（`nd_dentry=8`、`nd_flags=56`、`d_parent=24`），标记布局就绪，相对路径基路径检查与 `openat2 LOOKUP_IN_ROOT` 一并生效。
 - 内核：启用 RANDSTRUCT 的内核不会猜测偏移，仍然要求 BTF；缺少 BTF 时保持「⚠️零宽」提示。
+- 内核：修复内核文本与模块地址超出 arm64 分支 ±128MB 范围时 raw 热补丁失败后零宽防护直接关闭的问题；现在 raw 不可用时会自动退回 kprobe 模式生效。
 - 内核：使用天然布局回退时会在 `dmesg` 输出 `zwc: natural layout ready (randstruct disabled)`，便于排查。
 - 模块卡片与执行页：无 BTF 的非 RANDSTRUCT 内核（如 Android 12 5.10）现在显示 `✅零宽` 与 `✅ 零宽  热补丁模式`。
 - 模块：修复模块已加载且自隐藏、更新后 `.loaded_boot` 标记丢失时，再次执行 `service.sh` 误报「内核模块加载失败」的问题。
@@ -16,6 +17,7 @@ This update adds a natural struct layout fallback for non-RANDSTRUCT kernels wit
 
 - Kernel: when RANDSTRUCT is disabled and `/sys/kernel/btf/vmlinux` is unavailable, the guard now uses compile-time natural offsets (`nd_dentry=8`, `nd_flags=56`, `d_parent=24`) and marks the layout ready, enabling relative base-path checks and `openat2 LOOKUP_IN_ROOT`.
 - Kernel: RANDSTRUCT kernels never guess offsets and still require BTF; without BTF they keep the zero-width warning state.
+- Kernel: fixed the zero-width guard being disabled when raw branch patching fails because the kernel text and module addresses are more than the arm64 ±128MB branch range apart; it now falls back to kprobe mode automatically.
 - Kernel: the fallback logs `zwc: natural layout ready (randstruct disabled)` in `dmesg` for diagnostics.
 - Module card and Action page: non-RANDSTRUCT kernels without BTF (such as Android 12 5.10) now show `✅Zero-width` and `✅ Zero-width  Raw hook`.
 - Module: fixed a false "Kernel module failed to load" report when `service.sh` runs again after the module is already loaded (self-hidden from `lsmod`, and the update dropped the `.loaded_boot` marker).
