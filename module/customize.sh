@@ -23,23 +23,38 @@ kmi_from_uname() {
     # The device names its branch, so only that branch's module will do: one from another branch
     # has a different vermagic and the kernel would refuse it anyway.
     echo "${_branch}-${_ver}"
-    return
   fi
+}
 
-  # No branch in the string (a vendor kernel): fall back to the kernel version alone, and say so
-  # when more than one KMI matches it.
+KMI="$(kmi_from_uname)"
+if [ -z "$KMI" ]; then
+  # Vendor kernels may omit the android branch from uname (e.g. 5.10.233-gki-...).
+  # Ask KernelSU first: it falls back to vendor module vermagic and can tell the
+  # two 5.10 KMIs (android12-5.10 vs android13-5.10) apart.
+  _ksud="$(command -v ksud 2>/dev/null || true)"
+  if [ -z "$_ksud" ] && [ -x /data/adb/ksu/bin/ksud ]; then
+    _ksud=/data/adb/ksu/bin/ksud
+  fi
+  if [ -n "$_ksud" ]; then
+    _kmi="$("$_ksud" boot-info current-kmi 2>/dev/null || true)"
+    _kmi="${_kmi%%-kg*}"
+    case "$_kmi" in
+      android[0-9]*-[0-9]*.[0-9]*) KMI="$_kmi" ;;
+    esac
+  fi
+fi
+if [ -z "$KMI" ]; then
+  # Last resort: match the kernel version alone, and say so when more than one KMI matches it.
+  _ver="$(uname -r | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
   _cands=""
   for _c in $(ls "$MODPATH/ko" 2>/dev/null | sed 's/_arm64_fgetpriority\.ko$//' | sort -u); do
     [ "${_c#*-}" = "$_ver" ] && _cands="$_cands $_c"
   done
   _cands="${_cands# }"
-  [ "$(echo "$_cands" | wc -w)" -gt 1 ] && ui_print "! $(uname -r) fits $_cands; taking the first"
-  echo "${_cands%% *}"
-}
-
-KMI="$(kmi_from_uname)"
-if [ -z "$KMI" ] && command -v ksud >/dev/null; then
-    KMI=$(ksud boot-info current-kmi 2>/dev/null)
+  if [ -n "$_cands" ]; then
+    [ "$(echo "$_cands" | wc -w)" -gt 1 ] && ui_print "! $(uname -r) fits $_cands; taking the first"
+    KMI="${_cands%% *}"
+  fi
 fi
 
 SRC=""
