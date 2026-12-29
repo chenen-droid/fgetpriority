@@ -59,6 +59,18 @@ enumeration. For a fresh comparison with the current configuration, run
 `fgp-sync --status` as root; it also prints `zero_width: <mode> (layout ...)`.
 The card and Action use Chinese for Chinese system locales and English otherwise.
 
+## Kernel support and custom builds
+
+Prebuilt module zips cover standard GKI kernels with the Android 12–17 KMIs
+(`android12-5.10` through `android17-6.18`, Linux 5.10–6.18).
+
+**Kernels below 5.10 (4.14 / 4.19 / 5.4), and non-GKI or vendor-modified
+kernels, are not included in the prebuilt releases and GitHub Actions matrix.
+You need to compile the kernel module yourself against your kernel.** The
+detailed build guide, including kernel source/Image handling, symbol CRC
+extraction, legacy kernel compatibility notes, packaging, and verification,
+is at [docs/build.md](docs/build.md) (written in Chinese).
+
 ## Credits
 
 - [backslashxx](https://github.com/backslashxx) - Initial project owner
