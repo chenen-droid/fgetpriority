@@ -24,6 +24,7 @@ mod tests;
 const PERIODIC: Duration = Duration::from_secs(30);
 const PERIODIC_MAX: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(120);
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const QUERY_FAILURE_LIMIT: u8 = 3;
 
@@ -124,6 +125,10 @@ struct Backend<'a> {
     apply: &'a dyn Fn(&[Pair]) -> io::Result<()>,
     names: &'a dyn Fn(&[NameEntry]) -> io::Result<()>,
     query: &'a dyn Fn() -> io::Result<PolicyState>,
+    layout: Option<(
+        &'a crate::btf::Layout,
+        &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
+    )>,
 }
 
 #[cfg(test)]
@@ -140,6 +145,7 @@ pub(crate) fn run_loop_for_test(
             apply: &apply,
             names: &|_| Ok(()),
             query: &|| Err(io::ErrorKind::Unsupported.into()),
+            layout: None,
         },
         stop,
         test_timings(PERIODIC),
@@ -163,6 +169,7 @@ pub(crate) fn run_loop_for_test_with_query(
             apply: &apply,
             names: &|_| Ok(()),
             query: &query,
+            layout: None,
         },
         stop,
         test_timings(periodic),
@@ -282,15 +289,69 @@ pub(crate) struct PackageCache {
     db: Option<PackageDb>,
 }
 
-#[derive(Default)]
+fn next_retry_delay(delay: Duration) -> Duration {
+    delay.checked_mul(2).unwrap_or(RETRY_MAX).min(RETRY_MAX)
+}
+
 struct NameTable {
-    sent: Option<Vec<NameEntry>>,
+    desired: Vec<NameEntry>,
+    dirty: bool,
+    retry_after: Option<Instant>,
+    retry_delay: Duration,
+}
+
+impl Default for NameTable {
+    fn default() -> Self {
+        Self {
+            desired: Vec::new(),
+            dirty: false,
+            retry_after: None,
+            retry_delay: RETRY,
+        }
+    }
 }
 
 impl NameTable {
     fn sync(&mut self, backend: &Backend<'_>, names: &[NameEntry]) {
-        if self.sent.as_deref() != Some(names) {
-            self.sent = netlink::submit_names(names, backend.names).then(|| names.to_vec());
+        if self.desired != names {
+            self.desired = names.to_vec();
+            self.dirty = true;
+        }
+        // Explicit sync points (config/package changes, startup) bypass the
+        // failure backoff so the new table is attempted immediately.
+        self.retry_after = None;
+        self.retry_delay = RETRY;
+        self.flush(backend, Instant::now());
+    }
+
+    fn flush(&mut self, backend: &Backend<'_>, now: Instant) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        if self.retry_after.is_some_and(|due| now < due) {
+            return false;
+        }
+        if netlink::submit_names(&self.desired, backend.names) {
+            self.dirty = false;
+            self.retry_after = None;
+            self.retry_delay = RETRY;
+            true
+        } else {
+            self.retry_after = Some(now + self.retry_delay);
+            self.retry_delay = next_retry_delay(self.retry_delay);
+            false
+        }
+    }
+
+    fn retry(&mut self, backend: &Backend<'_>, now: Instant) -> bool {
+        self.flush(backend, now)
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        if self.dirty {
+            self.retry_after
+        } else {
+            None
         }
     }
 
@@ -299,6 +360,78 @@ impl NameTable {
         self.sync(backend, &[]);
         Ok(())
     }
+}
+
+struct LayoutRetry<'a> {
+    layout: &'a crate::btf::Layout,
+    push: &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
+    pending: bool,
+    retry_after: Option<Instant>,
+    retry_delay: Duration,
+}
+
+impl<'a> LayoutRetry<'a> {
+    fn new(
+        layout: &'a crate::btf::Layout,
+        push: &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
+    ) -> Self {
+        Self {
+            layout,
+            push,
+            pending: true,
+            retry_after: None,
+            retry_delay: RETRY,
+        }
+    }
+
+    fn flush(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return true;
+        }
+        if self.retry_after.is_some_and(|due| now < due) {
+            return false;
+        }
+        let layout = self.layout;
+        let push = self.push;
+        if netlink::submit_layout(layout, |layout| push(layout)) {
+            self.pending = false;
+            self.retry_after = None;
+            self.retry_delay = RETRY;
+            true
+        } else {
+            self.retry_after = Some(now + self.retry_delay);
+            self.retry_delay = next_retry_delay(self.retry_delay);
+            false
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        if self.pending {
+            self.retry_after
+        } else {
+            None
+        }
+    }
+}
+
+fn run_retries(
+    names: &mut NameTable,
+    layout: Option<&mut LayoutRetry<'_>>,
+    backend: &Backend<'_>,
+    now: Instant,
+) {
+    names.retry(backend, now);
+    if let Some(layout) = layout {
+        layout.flush(now);
+    }
+}
+
+fn retry_deadline(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> Option<Instant> {
+    let mut due = names.next_due();
+    if let Some(layout_due) = layout.and_then(LayoutRetry::next_due) {
+        due = Some(due.map_or(layout_due, |d| d.min(layout_due)));
+    }
+    due
 }
 
 impl PackageCache {
@@ -570,10 +703,8 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
     };
     let signals = install_signals()?;
     let mut client = netlink::Client::new();
-    match crate::btf::load_layout() {
-        Ok(layout) => {
-            netlink::submit_layout(&layout, |layout| client.push_layout(layout));
-        }
+    let layout = match crate::btf::load_layout() {
+        Ok(layout) => Some(layout),
         Err(e) => {
             // Non-RANDSTRUCT kernels may already have the natural layout
             // ready, in which case missing BTF is harmless.
@@ -583,9 +714,12 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             if !ready {
                 eprintln!("fgp-sync: kernel layout unavailable: {e}");
             }
+            None
         }
-    }
+    };
     let client = RefCell::new(client);
+    let push_layout = |layout: &crate::btf::Layout| client.borrow_mut().push_layout(layout);
+    let push_layout: &dyn Fn(&crate::btf::Layout) -> io::Result<()> = &push_layout;
     let result = run_loop(
         roots,
         paths,
@@ -593,6 +727,7 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             apply: &|pairs| client.borrow_mut().push_policy(pairs),
             names: &|names| client.borrow_mut().push_names(names),
             query: &|| client.borrow_mut().query_state(),
+            layout: layout.as_ref().map(|layout| (layout, push_layout)),
         },
         &STOP,
         Timings::default(),
@@ -613,6 +748,9 @@ fn run_loop(
     let apply = backend.apply;
     let query = backend.query;
     let mut names = NameTable::default();
+    let mut layout_retry = backend
+        .layout
+        .map(|(layout, push)| LayoutRetry::new(layout, push));
     purge_control_files(paths);
     let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
@@ -916,7 +1054,11 @@ fn run_loop(
                 }
             }
             display.update(Card::snapshot(&status, paused_cleared, observed));
-            let remaining = next_check.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+            let wake_at = retry_deadline(&names, layout_retry.as_ref())
+                .map_or(next_check, |due| due.min(next_check));
+            let remaining = wake_at.saturating_duration_since(now);
             sleep_interruptible(stop, remaining.min(timings.wait_slice), wait_mask)?;
             continue;
         }
@@ -1156,7 +1298,11 @@ fn run_loop(
         }
 
         display.update(Card::snapshot(&status, true, observed));
-        let remaining = next_check.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+        let wake_at = retry_deadline(&names, layout_retry.as_ref())
+            .map_or(next_check, |due| due.min(next_check));
+        let remaining = wake_at.saturating_duration_since(now);
         let timeout = remaining.min(timings.wait_slice);
         match Watcher::wait_for(watcher.as_ref(), timeout, wait_mask) {
             Ok(Wake::Changed) => {

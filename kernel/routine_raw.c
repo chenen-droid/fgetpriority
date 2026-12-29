@@ -1658,6 +1658,7 @@ static int fgp_raw_plan_restore(struct fgp_raw_plan *plan)
 		return rc;
 	plan->site_count = 0;
 	plan->published = false;
+	plan->island_published = false;
 #ifdef MODULE
 	if (plan->module_ref) {
 		module_put(THIS_MODULE);

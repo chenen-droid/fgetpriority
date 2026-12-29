@@ -93,6 +93,7 @@ fn only_confirmed_results_update_names() {
             Ok(())
         },
         query: &|| unreachable!(),
+        layout: None,
     };
     let mut guard = Guard::default();
     let mut names = NameTable::default();
@@ -154,6 +155,7 @@ fn failed_policy_never_publishes_names_and_failed_names_are_not_cached() {
             Ok(())
         },
         query: &|| unreachable!(),
+        layout: None,
     };
     let mut guard = Guard::default();
     let mut names = NameTable::default();
@@ -168,4 +170,73 @@ fn failed_policy_never_publishes_names_and_failed_names_are_not_cached() {
     sync().unwrap();
     sync().unwrap();
     assert_eq!(count.get(), 2);
+}
+
+#[test]
+fn failed_names_retry_with_backoff_until_success() {
+    let attempts = Cell::new(0);
+    let fail_remaining = Cell::new(2u32);
+    let backend = Backend {
+        apply: &|_| unreachable!(),
+        names: &|_| {
+            attempts.set(attempts.get() + 1);
+            if fail_remaining.replace(fail_remaining.get().saturating_sub(1)) > 0 {
+                Err(io::Error::other("name write failed"))
+            } else {
+                Ok(())
+            }
+        },
+        query: &|| unreachable!(),
+        layout: None,
+    };
+    let mut names = NameTable::default();
+    names.sync(&backend, &[NameEntry {
+        appid: 10001,
+        name: "test.one".into(),
+    }]);
+    assert_eq!(attempts.get(), 1);
+    let due1 = names.next_due().unwrap();
+    assert!(!names.flush(&backend, Instant::now()));
+    assert_eq!(attempts.get(), 1);
+    assert!(!names.flush(&backend, due1));
+    assert_eq!(attempts.get(), 2);
+    let due2 = names.next_due().unwrap();
+    assert!(due2 > due1);
+    assert!(names.flush(&backend, due2));
+    assert_eq!(attempts.get(), 3);
+    assert!(names.next_due().is_none());
+    assert!(names.flush(&backend, due2));
+    assert_eq!(attempts.get(), 3);
+}
+
+#[test]
+fn failed_layout_push_retries_until_success() {
+    let attempts = Cell::new(0);
+    let fail_remaining = Cell::new(1u32);
+    let push = |_: &crate::btf::Layout| {
+        attempts.set(attempts.get() + 1);
+        if fail_remaining.replace(fail_remaining.get().saturating_sub(1)) > 0 {
+            Err(io::Error::other("layout write failed"))
+        } else {
+            Ok(())
+        }
+    };
+    let layout = crate::btf::Layout {
+        version: crate::btf::LAYOUT_VERSION,
+        nameidata_dentry_off: 8,
+        nameidata_flags_off: 56,
+        dentry_parent_off: 24,
+    };
+    let mut retry = LayoutRetry::new(&layout, &push);
+    let t0 = Instant::now();
+    assert!(!retry.flush(t0));
+    assert_eq!(attempts.get(), 1);
+    let due = retry.next_due().unwrap();
+    assert!(!retry.flush(t0));
+    assert_eq!(attempts.get(), 1);
+    assert!(retry.flush(due));
+    assert_eq!(attempts.get(), 2);
+    assert!(retry.next_due().is_none());
+    assert!(retry.flush(due));
+    assert_eq!(attempts.get(), 2);
 }
