@@ -1,21 +1,19 @@
-## v0.0.12
+## v0.0.13
 
 ### 中文更新日志
 
-本次更新为内核新增零宽字符路径防护，解决存储目录 `Android/data`、`Android/obb`、`Android/media` 下利用零宽字符（Default_Ignorable 码点）绕过 FUSE 路径检查、探测包名存在性的问题。
+本次更新为没有 BTF 的非 RANDSTRUCT 内核增加天然结构体布局回退，修复 Android 12 / 5.10 等设备执行页显示 `⚠️ 零宽  热补丁模式（布局未就绪，仅绝对路径）` 的问题。
 
-- 内核：对普通应用的路径查找新增零宽字符拦截，`Android/{data,obb,media}/<pkg>` 这几段中出现非 ASCII / 零宽字符时统一返回 `ENOENT`，不会产生 `EACCES`/`EEXIST` 之类的存在性旁路。
-- 内核：通过 `link_path_walk` 的 raw 分支热补丁实现，无额外定时器或后台唤醒；raw 补丁不可用时自动退回 kprobe 兜底。兼容 Android 12–17（5.10–6.18）的 8 个 KMI，结构体字段偏移通过 `/sys/kernel/btf/vmlinux` 动态解析。
-- 模块卡片与执行页新增「零宽」状态：卡片显示 `✅零宽` / `⚠️零宽` / `❌零宽`，执行页和 `fgp-sync --status` 可查看当前是热补丁模式（raw）、kprobe 兼容模式还是未启用。
-- 建议先卸载或禁用 **FuseHide、FuseFixer**（以及同类 MediaProvider/FUSE 零宽修复模块）再使用本模块，避免重复 hook 或冲突；安装或更新后需要重启一次生效。
-- 首次安装后如果卡片里的「零宽」显示为警告，可查看执行页或 `dmesg | grep zwc` 确认模式。
+- 内核：当内核未启用 RANDSTRUCT 且缺少 `/sys/kernel/btf/vmlinux` 时，自动使用编译期计算的天然布局偏移（`nd_dentry=8`、`nd_flags=56`、`d_parent=24`），标记布局就绪，相对路径基路径检查与 `openat2 LOOKUP_IN_ROOT` 一并生效。
+- 内核：启用 RANDSTRUCT 的内核不会猜测偏移，仍然要求 BTF；缺少 BTF 时保持「⚠️零宽」提示。
+- 内核：使用天然布局回退时会在 `dmesg` 输出 `zwc: randstruct disabled, natural layout fallback active`，便于排查。
+- 模块卡片与执行页：无 BTF 的非 RANDSTRUCT 内核（如 Android 12 5.10）现在显示 `✅零宽` 与 `✅ 零宽  热补丁模式`。
 
 ### English Changelog
 
-This update adds a kernel-side zero-width character path guard, closing the storage path bypass where Default_Ignorable code points in `Android/data`, `Android/obb`, or `Android/media` could bypass FUSE path checks and leak whether a package directory exists.
+This update adds a natural struct layout fallback for non-RANDSTRUCT kernels without BTF, fixing the `⚠️ Zero-width  Raw hook (layout missing, absolute paths only)` warning on Android 12 / 5.10 devices.
 
-- Kernel: path lookups from untrusted apps now return `ENOENT` when any of the `Android/{data,obb,media}/<pkg>` components contains non-ASCII or zero-width characters, avoiding `EACCES`/`EEXIST` existence oracles.
-- Kernel: implemented as a raw branch hook on `link_path_walk` with no extra timers or background wakeups; it automatically falls back to a kprobe if raw patching is unavailable. Supports all 8 KMIs from Android 12 to Android 17 (5.10–6.18), resolving struct offsets dynamically from `/sys/kernel/btf/vmlinux`.
-- Module card and Action page now show a **Zero-width** status: the card uses `✅零宽` / `⚠️零宽` / `❌零宽`, while the Action page and `fgp-sync --status` report whether raw hook mode, kprobe fallback mode, or disabled state is active.
-- **Uninstall or disable FuseHide / FuseFixer** (and similar MediaProvider/FUSE zero-width fix modules) before using this module to avoid duplicate hooks or conflicts. A reboot is required after installing or updating.
-- If the card shows a zero-width warning after installation, check the Action page or run `dmesg | grep zwc` to confirm the active mode.
+- Kernel: when RANDSTRUCT is disabled and `/sys/kernel/btf/vmlinux` is unavailable, the guard now uses compile-time natural offsets (`nd_dentry=8`, `nd_flags=56`, `d_parent=24`) and marks the layout ready, enabling relative base-path checks and `openat2 LOOKUP_IN_ROOT`.
+- Kernel: RANDSTRUCT kernels never guess offsets and still require BTF; without BTF they keep the zero-width warning state.
+- Kernel: the fallback logs `zwc: randstruct disabled, natural layout fallback active` in `dmesg` for diagnostics.
+- Module card and Action page: non-RANDSTRUCT kernels without BTF (such as Android 12 5.10) now show `✅Zero-width` and `✅ Zero-width  Raw hook`.
