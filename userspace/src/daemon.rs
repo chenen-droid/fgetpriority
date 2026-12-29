@@ -574,7 +574,16 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
         Ok(layout) => {
             netlink::submit_layout(&layout, |layout| client.push_layout(layout));
         }
-        Err(e) => eprintln!("fgp-sync: kernel layout unavailable: {e}"),
+        Err(e) => {
+            // Non-RANDSTRUCT kernels may already have the natural layout
+            // ready, in which case missing BTF is harmless.
+            let ready = client
+                .query_state()
+                .is_ok_and(|state| state.zwc.layout_ready);
+            if !ready {
+                eprintln!("fgp-sync: kernel layout unavailable: {e}");
+            }
+        }
     }
     let client = RefCell::new(client);
     let result = run_loop(

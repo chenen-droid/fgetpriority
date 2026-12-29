@@ -203,7 +203,7 @@ static void fgp_zwc_use_natural_layout(void)
 	if (ret)
 		pr_warn("zwc: natural layout fallback failed: %d\n", ret);
 	else
-		pr_info("zwc: randstruct disabled, natural layout fallback active\n");
+		pr_info("zwc: natural layout ready (randstruct disabled)\n");
 #endif
 }
 

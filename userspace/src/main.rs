@@ -117,7 +117,14 @@ fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Resu
         Ok(layout) => {
             netlink::submit_layout(&layout, netlink::push_layout);
         }
-        Err(e) => eprintln!("fgp-sync: kernel layout unavailable: {e}"),
+        Err(e) => {
+            // Non-RANDSTRUCT kernels may already have the natural layout
+            // ready, in which case missing BTF is harmless.
+            let ready = netlink::query_state().is_ok_and(|state| state.zwc.layout_ready);
+            if !ready {
+                eprintln!("fgp-sync: kernel layout unavailable: {e}");
+            }
+        }
     }
     netlink::push_policy(pairs)?;
     netlink::submit_names(names, netlink::push_names);
