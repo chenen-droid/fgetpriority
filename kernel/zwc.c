@@ -14,7 +14,7 @@
  * by every path based syscall, and turns such lookups from untrusted app UIDs
  * into -ENOENT before VFS/FUSE/BPF sees them.  The wrapper is installed by
  * patching the three call sites in fs/namei.c; a kprobe on link_path_walk is
- * used only when raw patching finds no call site.
+ * used when raw patching is unavailable (no call site or out-of-range module).
  */
 #include <asm/ptrace.h>
 #include <linux/dcache.h>
@@ -588,8 +588,9 @@ static int fgp_zwc_init(void)
 
 	ret = raw_patch_self_call(hook_p, sym.addr);
 	if (ret) {
-		pr_err("zwc: self patch failed: %d\n", ret);
-		return ret;
+		pr_warn("zwc: self patch failed: %d; trying kprobe fallback\n",
+			ret);
+		goto kprobe_fallback;
 	}
 
 	fgp_raw_group_init(&raw_zwc_group, sym.addr,
@@ -603,10 +604,10 @@ static int fgp_zwc_init(void)
 		if (ret == -ENOENT)
 			continue;
 		if (ret) {
-			pr_err("zwc: patching %s failed: %d\n",
-			       fgp_zwc_callers[i], ret);
+			pr_warn("zwc: patching %s failed: %d; trying kprobe fallback\n",
+				fgp_zwc_callers[i], ret);
 			fgp_raw_restore_group(&raw_zwc_group);
-			return ret;
+			goto kprobe_fallback;
 		}
 	}
 
@@ -616,7 +617,8 @@ static int fgp_zwc_init(void)
 		return 0;
 	}
 
-	/* No raw call site: fall back to a kprobe on the function address. */
+kprobe_fallback:
+	/* Raw branch hook unavailable: fall back to a kprobe on the function. */
 	fgp_raw_group_init(&raw_zwc_group, 0, 0, 0);
 	ret = fgp_zwc_kprobe_init(sym.addr);
 	if (ret) {
