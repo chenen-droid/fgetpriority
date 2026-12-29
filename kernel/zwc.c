@@ -136,6 +136,26 @@ static void (*fgp_zwc_take_name_fn)(struct name_snapshot *snap,
 				    struct dentry *dentry);
 static void (*fgp_zwc_release_name_fn)(struct name_snapshot *snap);
 
+static noinline __nocfi void fgp_zwc_call_take_name(struct name_snapshot *snap,
+						    struct dentry *dentry)
+{
+	void (*fn)(struct name_snapshot *, struct dentry *) =
+		READ_ONCE(fgp_zwc_take_name_fn);
+
+	if (fn)
+		fn(snap, dentry);
+}
+
+static noinline __nocfi void
+fgp_zwc_call_release_name(struct name_snapshot *snap)
+{
+	void (*fn)(struct name_snapshot *) =
+		READ_ONCE(fgp_zwc_release_name_fn);
+
+	if (fn)
+		fn(snap);
+}
+
 struct fgp_zwc_parse {
 	unsigned char comps[FGP_ZWC_MAX_COMPS];
 	unsigned int n;
@@ -460,12 +480,9 @@ static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
 	struct dentry *cur = dentry;
 	unsigned int count = 0;
 	unsigned int steps = 0;
-	void (*take)(struct name_snapshot *, struct dentry *) =
-		READ_ONCE(fgp_zwc_take_name_fn);
-	void (*release)(struct name_snapshot *) =
-		READ_ONCE(fgp_zwc_release_name_fn);
 
-	if (!take || !release)
+	if (!READ_ONCE(fgp_zwc_take_name_fn) ||
+	    !READ_ONCE(fgp_zwc_release_name_fn))
 		return 0;
 
 	rcu_read_lock();
@@ -474,18 +491,18 @@ static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
 		struct dentry *parent;
 
 		steps++;
-		take(&snap, cur);
+		fgp_zwc_call_take_name(&snap, cur);
 		if (snap.name.name && snap.name.len &&
 		    !(snap.name.len == 1 && snap.name.name[0] == '/')) {
 			if (count >= max) {
 				*overflow = true;
-				release(&snap);
+				fgp_zwc_call_release_name(&snap);
 				break;
 			}
 			rev[count++] =
 				fgp_zwc_classify(snap.name.name, snap.name.len);
 		}
-		release(&snap);
+		fgp_zwc_call_release_name(&snap);
 
 		parent = (struct dentry *)fgp_zwc_read_ptr(cur, off);
 		if (!fgp_zwc_ptr_ok(parent) || parent == cur)
@@ -642,13 +659,10 @@ static unsigned int fgp_hide_collect_base(struct dentry *dentry,
 	struct dentry *cur = dentry;
 	unsigned int count = 0;
 	unsigned int steps = 0;
-	void (*take)(struct name_snapshot *, struct dentry *) =
-		READ_ONCE(fgp_zwc_take_name_fn);
-	void (*release)(struct name_snapshot *) =
-		READ_ONCE(fgp_zwc_release_name_fn);
 
 	base->used = 0;
-	if (!take || !release)
+	if (!READ_ONCE(fgp_zwc_take_name_fn) ||
+	    !READ_ONCE(fgp_zwc_release_name_fn))
 		return 0;
 
 	rcu_read_lock();
@@ -657,11 +671,11 @@ static unsigned int fgp_hide_collect_base(struct dentry *dentry,
 		struct dentry *parent;
 
 		steps++;
-		take(&snap, cur);
+		fgp_zwc_call_take_name(&snap, cur);
 		if (snap.name.name && snap.name.len &&
 		    !(snap.name.len == 1 && snap.name.name[0] == '/')) {
 			if (count >= FGP_ZWC_MAX_BASE) {
-				release(&snap);
+				fgp_zwc_call_release_name(&snap);
 				break;
 			}
 			base->kinds[count] =
@@ -680,7 +694,7 @@ static unsigned int fgp_hide_collect_base(struct dentry *dentry,
 			}
 			count++;
 		}
-		release(&snap);
+		fgp_zwc_call_release_name(&snap);
 
 		parent = (struct dentry *)fgp_zwc_read_ptr(cur, off);
 		if (!fgp_zwc_ptr_ok(parent) || parent == cur)

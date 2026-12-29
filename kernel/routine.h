@@ -14,7 +14,12 @@
 #include <linux/mm.h>
 
 #ifdef MODULE
-static __always_inline long fgp_copy_from_user_nofault(void *dst,
+/*
+ * kallsyms-resolved pointers are called through a __nocfi wrapper, matching
+ * the other bootstrap helpers: on CFI kernels the slowpath check expects a
+ * CFI jump table target, while kallsyms returns the plain function address.
+ */
+static noinline __nocfi long fgp_copy_from_user_nofault(void *dst,
 						       const void __user *src,
 						       size_t size)
 {
