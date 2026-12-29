@@ -10,6 +10,7 @@
 - 内核：使用天然布局回退时会在 `dmesg` 输出 `zwc: natural layout ready (randstruct disabled)`，便于排查。
 - 模块卡片与执行页：无 BTF 的非 RANDSTRUCT 内核（如 Android 12 5.10）现在显示 `✅零宽` 与 `✅ 零宽  热补丁模式`。
 - 模块：修复模块已加载且自隐藏、更新后 `.loaded_boot` 标记丢失时，再次执行 `service.sh` 误报「内核模块加载失败」的问题。
+- 模块：修复 vendor 内核的 `uname -r` 不含 `android12/android13/android14` 分支名时（如 `5.10.233-gki-...`），5.10 / 5.15 可能选错 KMI 导致内核模块加载失败的问题；现在优先通过 KernelSU 查询实际 KMI，再回退到按内核版本匹配。
 
 ### English Changelog
 
@@ -21,3 +22,4 @@ This update adds a natural struct layout fallback for non-RANDSTRUCT kernels wit
 - Kernel: the fallback logs `zwc: natural layout ready (randstruct disabled)` in `dmesg` for diagnostics.
 - Module card and Action page: non-RANDSTRUCT kernels without BTF (such as Android 12 5.10) now show `✅Zero-width` and `✅ Zero-width  Raw hook`.
 - Module: fixed a false "Kernel module failed to load" report when `service.sh` runs again after the module is already loaded (self-hidden from `lsmod`, and the update dropped the `.loaded_boot` marker).
+- Module: fixed wrong KMI selection on vendor kernels whose `uname -r` omits the `android12/android13/android14` branch (e.g. `5.10.233-gki-...`), which could pick the wrong 5.10 / 5.15 module and fail to load; KernelSU is now queried for the actual KMI first, with kernel-version matching as fallback.
