@@ -1,23 +1,23 @@
-## v0.0.16
+## v0.0.17
 
 ### 中文更新日志
 
-这次更新主要是让隐藏应用在共享存储里也藏得住，同时把耗电和同步稳定性控制好。
+这一版主要是给 v0.0.16 修问题，两个症状：
 
-- 隐藏更彻底：当你用 HMA-OSS 对某个应用隐藏了另一个应用后，被隐藏应用的 `Android/data`、`Android/obb`、`Android/media` 文件夹在调用方看来也会直接“不存在”。以前只能挡住带特殊字符的路径，现在普通路径（包括大小写不同的写法和多余斜杠、`.`/`..` 之类的绕路写法）也会返回“不存在”，Duck Detector 的 FUSE stat 探测不会再看到这些目录。
-- 更省电、更快：普通应用访问自己的私有目录时，新的路径检查基本不增加开销；只有真正的共享存储路径才会多做检查。
-- 同步更稳：开机时如果隐藏规则相关的数据偶尔下发失败，会自动重试并逐步延长间隔，成功后立刻停止；空闲时不会多唤醒，耗电和以前一样。
-- 修复了热补丁跳板页在恢复时没有释放的小内存泄漏。
+- 修复部分手机装 v0.0.16 后反复重启/进桌面后重启的问题。踩到的是刷了第三方或移植系统、用了自编内核的机型（比如 5.10 内核）。原因是 v0.0.16 新加的路径检查在调用内核函数时，没有按这类内核的安全检查规则来，内核直接把它拦下并崩掉；现在改成了这类内核也认的调用方式。
+- 修复零宽一直显示“布局未就绪，仅绝对路径”的问题。之前模块会把一些其实没提供结构布局信息的内核误判成有，于是一直等用户态把布局发过来，结果相对路径的隐藏和零宽检查没开起来。现在会先确认内核真的有布局信息才用，没有就用模块自带的通用布局，正常应该恢复成“✅ 零宽 热补丁模式”，相对路径也能正常检查。
+
+另外把内核布局的读取和更新改稳了：用户态读到的真实布局可以覆盖模块之前的猜测，而且不会读到改到一半的数据。
 
 说明：本模块负责系统 `getpriority` 结果隐藏和共享存储路径隐藏；通过系统安装服务（PackageInstaller）等其他系统接口进行的探测，不在本模块的处理范围内。
 
 ### English Changelog
 
-This update keeps hidden apps hidden in shared storage as well, while keeping power use and sync reliability under control.
+This release fixes two issues from v0.0.16.
 
-- Better hiding: when HMA-OSS hides one app from another, the hidden app's `Android/data`, `Android/obb`, and `Android/media` folders now look absent to the caller. Previously only paths containing special characters were blocked; ordinary paths (including different letter cases, repeated slashes, and `.`/`..` tricks) now also return "not found", so Duck Detector's FUSE stat probe no longer sees those directories.
-- Lighter and faster: apps looking up paths in their own private storage barely pay any extra cost; only real shared-storage paths get the extra check.
-- More reliable sync: if the data needed for hiding rules fails to upload at boot, it is retried automatically with increasing delays and stops as soon as it succeeds. Idle wakeups are unchanged, so power use stays the same.
-- Fixed a small memory leak where the hot-patch trampoline page was not released on restore.
+- Fixed boot loops / reboots after reaching the launcher on some phones running ported ROMs or custom kernels (such as 5.10 kernels). The new path checks called kernel functions in a way that those kernels' CFI checks rejected; they now use calls those kernels accept.
+- Fixed the zero-width status staying at "layout missing, absolute paths only". The module mistook kernels without real struct layout information for kernels with it, so it kept waiting for a layout from userspace and skipped relative-path checks. It now uses the kernel layout only when it actually exists, otherwise it falls back to the built-in generic layout. The status should return to normal and relative-path hiding should work again.
+
+Also made layout updates safer: the real layout reported by userspace can replace the module's earlier guess, and readers never see a half-updated layout.
 
 Note: this module handles system `getpriority` result hiding and shared-storage path hiding. Probes through other system interfaces, such as the system PackageInstaller service, are outside this module's scope.
