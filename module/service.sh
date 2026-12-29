@@ -6,6 +6,11 @@ SYNC="$MODDIR/bin/fgp-sync"
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 MARKER="$MODDIR/.loaded_boot"
 
+fgp_kernel_alive() {
+	[ -x "$SYNC" ] || return 1
+	"$SYNC" --status-brief 2>/dev/null | grep -q '^kernel_available=1$'
+}
+
 . "$MODDIR/status.sh"
 fgp_active || exit 0
 
@@ -44,8 +49,16 @@ else
 
 	if ! insmod "$KO" kallsyms_lookup_name_fn="$addr" ; then
 		if ! ksud insmod "$KO" kallsyms_lookup_name_fn="$addr"; then
-			fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 内核模块加载失败' '[❌Kernel · ⏸️Sync] Kernel module failed to load')"
-			exit 1
+			# The module hides itself from lsmod, and updating the module
+			# directory removes $MARKER, so another load in the same boot
+			# fails with EEXIST. Probe the live netlink family before
+			# reporting a load failure.
+			if fgp_kernel_alive; then
+				echo "fgetpriority already loaded; reboot to load the updated module" >&2
+			else
+				fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 内核模块加载失败' '[❌Kernel · ⏸️Sync] Kernel module failed to load')"
+				exit 1
+			fi
 		fi
 	fi
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
