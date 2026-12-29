@@ -19,7 +19,9 @@ forked with HMA-OSS rule synchronization.
   falls back to a kprobe only when raw patching is unavailable. It adds no
   timers or background wakeups, works across the Android 12–17 KMIs
   (5.10–6.18), and resolves struct offsets dynamically from
-  `/sys/kernel/btf/vmlinux`.
+  `/sys/kernel/btf/vmlinux`. On kernels built without RANDSTRUCT where BTF is
+  unavailable (such as Android 12 5.10 GKI), it uses the natural struct
+  layout instead; randomized kernels still require BTF.
 
 ## How to use?
 

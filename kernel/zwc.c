@@ -20,9 +20,12 @@
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/fs.h>
+#include <linux/kconfig.h>
 #include <linux/kprobes.h>
 #include <linux/namei.h>
+#include <linux/path.h>
 #include <linux/rcupdate.h>
+#include <linux/stddef.h>
 #include <linux/string.h>
 
 #include "zwc.h"
@@ -56,7 +59,40 @@
 #define FGP_ZWC_KPTR_MIN	0xffff000000000000UL
 #endif
 
-/* Layout offsets are delivered from userspace after parsing vmlinux BTF. */
+/*
+ * With randstruct disabled, nameidata and dentry keep their natural layout,
+ * which has been unchanged across 5.10-6.18.  Such kernels can use the
+ * natural offsets even when BTF is unavailable (e.g. Android 12 5.10 GKI).
+ * Randomized kernels still require the layout parsed from vmlinux BTF.
+ */
+#if IS_ENABLED(CONFIG_RANDSTRUCT) || \
+	IS_ENABLED(CONFIG_RANDSTRUCT_FULL) || \
+	IS_ENABLED(CONFIG_RANDSTRUCT_PERFORMANCE) || \
+	IS_ENABLED(CONFIG_GCC_PLUGIN_RANDSTRUCT) || \
+	IS_ENABLED(CONFIG_GCC_PLUGIN_RANDSTRUCT_PERFORMANCE)
+#define FGP_ZWC_RANDSTRUCT 1
+#else
+#define FGP_ZWC_RANDSTRUCT 0
+#endif
+
+/* Fixed prefix of struct nameidata (defined in fs/namei.c). */
+struct fgp_zwc_nameidata_prefix {
+	struct path path;
+	struct qstr last;
+	struct path root;
+	struct inode *inode;
+	unsigned int flags;
+};
+
+#define FGP_ZWC_NATURAL_ND_DENTRY_OFF \
+	(offsetof(struct fgp_zwc_nameidata_prefix, path) + \
+	 offsetof(struct path, dentry))
+#define FGP_ZWC_NATURAL_ND_FLAGS_OFF \
+	offsetof(struct fgp_zwc_nameidata_prefix, flags)
+#define FGP_ZWC_NATURAL_DENTRY_PARENT_OFF \
+	offsetof(struct dentry, d_parent)
+
+/* Layout offsets come from BTF userspace, or natural layout if randstruct off. */
 static unsigned int fgp_zwc_nd_dentry_off;
 static unsigned int fgp_zwc_nd_flags_off;
 static unsigned int fgp_zwc_dentry_parent_off;
@@ -150,6 +186,25 @@ int fgp_zwc_set_layout(const struct fgp_layout *layout)
 		layout->nameidata_dentry_off, layout->nameidata_flags_off,
 		layout->dentry_parent_off);
 	return 0;
+}
+
+static void fgp_zwc_use_natural_layout(void)
+{
+#if !FGP_ZWC_RANDSTRUCT
+	const struct fgp_layout layout = {
+		.version = FGP_LAYOUT_VERSION,
+		.nameidata_dentry_off = FGP_ZWC_NATURAL_ND_DENTRY_OFF,
+		.nameidata_flags_off = FGP_ZWC_NATURAL_ND_FLAGS_OFF,
+		.dentry_parent_off = FGP_ZWC_NATURAL_DENTRY_PARENT_OFF,
+	};
+	int ret;
+
+	ret = fgp_zwc_set_layout(&layout);
+	if (ret)
+		pr_warn("zwc: natural layout fallback failed: %d\n", ret);
+	else
+		pr_info("zwc: randstruct disabled, natural layout fallback active\n");
+#endif
 }
 
 static inline bool fgp_zwc_untrusted(void)
@@ -527,6 +582,9 @@ static int fgp_zwc_init(void)
 	hook_p = kernel_function_lookup(fgp_hook_link_path_walk);
 	if (!hook_p)
 		return -ENOENT;
+
+	/* Install the fallback before the hook can fire any lookups. */
+	fgp_zwc_use_natural_layout();
 
 	ret = raw_patch_self_call(hook_p, sym.addr);
 	if (ret) {

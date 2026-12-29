@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Minimal vmlinux BTF reader: extracts private kernel struct offsets used by
 //! the zero-width path guard. `struct nameidata` and `struct dentry` carry
-//! `__randomize_layout`, so hardcoded offsets cannot be trusted across KMIs.
+//! `__randomize_layout`, so hardcoded offsets cannot be trusted on randomized
+//! kernels; the kernel only uses the natural layout when RANDSTRUCT is off.
 use std::fs;
 use std::io;
 
