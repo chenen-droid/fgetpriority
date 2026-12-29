@@ -29,10 +29,12 @@
 
 #include <asm/current.h>
 #include <asm/memory.h>
+#include <asm/pgtable.h>
 #include <asm/syscall.h>
 
 #include <linux/atomic.h>
 #include <linux/compiler.h>
+#include <linux/cpu.h>
 #include <linux/cred.h>
 #include <linux/init.h>
 #include <linux/ioprio.h>

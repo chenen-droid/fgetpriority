@@ -13,8 +13,9 @@
  * The guard wraps link_path_walk(), the single path resolution entry shared
  * by every path based syscall, and turns such lookups from untrusted app UIDs
  * into -ENOENT before VFS/FUSE/BPF sees them.  The wrapper is installed by
- * patching the three call sites in fs/namei.c; a kprobe on link_path_walk is
- * used when raw patching is unavailable (no call site or out-of-range module).
+ * patching the three call sites in fs/namei.c; when this module's handler is
+ * out of direct BL reach a near-island veneer page is used, and a kprobe on
+ * link_path_walk remains the last-resort fallback.
  */
 #include <asm/ptrace.h>
 #include <linux/dcache.h>
@@ -98,8 +99,9 @@ static unsigned int fgp_zwc_nd_flags_off;
 static unsigned int fgp_zwc_dentry_parent_off;
 static bool fgp_zwc_layout_ready;
 
-static struct fgp_raw_group raw_zwc_group;
+static struct fgp_raw_plan raw_zwc_plan;
 static struct kprobe *fgp_zwc_kp;
+static int (*fgp_zwc_link_path_walk_fn)(const char *name, void *nd);
 static void (*fgp_zwc_take_name_fn)(struct name_snapshot *snap,
 				    struct dentry *dentry);
 static void (*fgp_zwc_release_name_fn)(struct name_snapshot *snap);
@@ -138,7 +140,7 @@ unsigned int fgp_zwc_state(void)
 	unsigned int mode;
 	bool base_ready;
 
-	if (READ_ONCE(raw_zwc_group.total_sites))
+	if (READ_ONCE(raw_zwc_plan.published))
 		mode = FGP_ZWC_MODE_RAW;
 	else if (READ_ONCE(fgp_zwc_kp))
 		mode = FGP_ZWC_MODE_KPROBE;
@@ -474,11 +476,13 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 }
 
 /*
- * Raw branch hooked wrapper around link_path_walk().  The recursive call is
- * patched at init time to the native link_path_walk(), mirroring
- * gphook_find_user().
+ * Raw branch hooked wrapper around link_path_walk().  The native entry is
+ * resolved at init and called through a __nocfi pointer, so the hook never
+ * needs a module->kernel self-patch (which can be out of BL range when the
+ * module is loaded far from the kernel image).
  */
-FGP_ZWC_KEEP_SYMBOL int fgp_hook_link_path_walk(const char *name, void *nd)
+FGP_ZWC_KEEP_SYMBOL __nocfi int fgp_hook_link_path_walk(const char *name,
+							void *nd)
 {
 	int ret;
 
@@ -486,7 +490,7 @@ FGP_ZWC_KEEP_SYMBOL int fgp_hook_link_path_walk(const char *name, void *nd)
 		asm volatile("" ::: "memory");
 		return -ENOENT;
 	}
-	ret = fgp_hook_link_path_walk(name, nd);
+	ret = READ_ONCE(fgp_zwc_link_path_walk_fn)(name, nd);
 	asm volatile("" : "+r"(ret));
 	return ret;
 }
@@ -586,40 +590,47 @@ static int fgp_zwc_init(void)
 	/* Install the fallback before the hook can fire any lookups. */
 	fgp_zwc_use_natural_layout();
 
-	ret = raw_patch_self_call(hook_p, sym.addr);
-	if (ret) {
-		pr_warn("zwc: self patch failed: %d; trying kprobe fallback\n",
-			ret);
-		goto kprobe_fallback;
-	}
+	WRITE_ONCE(fgp_zwc_link_path_walk_fn,
+		   (typeof(fgp_zwc_link_path_walk_fn))sym.addr);
+	smp_wmb();
 
-	fgp_raw_group_init(&raw_zwc_group, sym.addr,
-			   fgp_lookup_cfi_jt("link_path_walk", sym.addr),
-			   hook_p);
+	fgp_raw_plan_init(&raw_zwc_plan, sym.addr,
+			  fgp_lookup_cfi_jt("link_path_walk", sym.addr),
+			  hook_p);
 	for (i = 0; i < ARRAY_SIZE(fgp_zwc_callers); i++) {
 		unsigned int sites = 0;
 
-		ret = fgp_raw_patch_caller(&raw_zwc_group,
-					   fgp_zwc_callers[i], &sites);
+		ret = fgp_raw_plan_add_caller(&raw_zwc_plan,
+					      fgp_zwc_callers[i], &sites);
 		if (ret == -ENOENT)
 			continue;
 		if (ret) {
-			pr_warn("zwc: patching %s failed: %d; trying kprobe fallback\n",
+			pr_warn("zwc: scanning %s failed: %d; trying kprobe fallback\n",
 				fgp_zwc_callers[i], ret);
-			fgp_raw_restore_group(&raw_zwc_group);
+			fgp_raw_plan_destroy(&raw_zwc_plan);
 			goto kprobe_fallback;
 		}
 	}
-
-	if (raw_zwc_group.total_sites) {
-		pr_info("zwc: raw link_path_walk hook active (%u site(s))\n",
-			raw_zwc_group.total_sites);
-		return 0;
+	if (!raw_zwc_plan.site_count) {
+		fgp_raw_plan_destroy(&raw_zwc_plan);
+		goto kprobe_fallback;
 	}
+
+	ret = fgp_raw_plan_commit(&raw_zwc_plan);
+	if (ret) {
+		pr_warn("zwc: raw patch failed: %d; trying kprobe fallback\n",
+			ret);
+		fgp_raw_plan_destroy(&raw_zwc_plan);
+		goto kprobe_fallback;
+	}
+
+	pr_info("zwc: raw link_path_walk hook active (%u site(s)%s)\n",
+		raw_zwc_plan.site_count,
+		raw_zwc_plan.island_present ? ", near-island veneer" : "");
+	return 0;
 
 kprobe_fallback:
 	/* Raw branch hook unavailable: fall back to a kprobe on the function. */
-	fgp_raw_group_init(&raw_zwc_group, 0, 0, 0);
 	ret = fgp_zwc_kprobe_init(sym.addr);
 	if (ret) {
 		pr_err("zwc: kprobe fallback failed: %d\n", ret);
@@ -633,11 +644,12 @@ static void fgp_zwc_exit(void)
 {
 	int ret;
 
-	if (raw_zwc_group.total_sites) {
-		ret = fgp_raw_restore_group(&raw_zwc_group);
+	if (raw_zwc_plan.site_count) {
+		ret = fgp_raw_plan_restore(&raw_zwc_plan);
 		if (ret)
 			pr_err("zwc: hook restore incomplete: %d\n", ret);
 	}
+	fgp_raw_plan_destroy(&raw_zwc_plan);
 	if (fgp_zwc_kp) {
 		unregister_kprobe(fgp_zwc_kp);
 		synchronize_rcu();

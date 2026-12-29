@@ -149,8 +149,38 @@ struct fgp_raw_group {
 	unsigned int total_sites;
 };
 
+/*
+ * Two-phase raw patch plan used by the zero-width hook.  Unlike the legacy
+ * per-caller patching above, call sites are collected first, near-island
+ * veneers (when the handler is out of direct branch reach) are prepared, and
+ * all call sites are published in a single stop_machine() pass.
+ */
+struct fgp_raw_site {
+	void *addr;
+	u32 orig_insn;
+	u32 new_insn;
+};
+
+struct fgp_raw_plan {
+	uintptr_t orig_addr;
+	uintptr_t alt_addr;
+	uintptr_t hook_addr;
+	struct fgp_raw_site *sites;
+	unsigned int site_count;
+	unsigned int site_cap;
+	void *island_mem;
+	void *island_exec;
+	size_t island_size;
+	bool island_present;
+	bool island_published;
+	bool island_must_keep;
+	bool module_ref;
+	bool published;
+};
+
 static struct fgp_raw_group raw_find_group;
 static struct fgp_raw_group raw_commit_group;
+static bool fgp_raw_plan_residual;
 
 /*
  * Caller ranges resolved for the hooked syscalls.  Kept even if raw patching
@@ -676,7 +706,8 @@ static int fgp_raw_restore_group(struct fgp_raw_group *group)
 static bool raw_hooks_residual(void)
 {
 	return raw_find_group.total_sites != 0 ||
-	       raw_commit_group.total_sites != 0;
+	       raw_commit_group.total_sites != 0 ||
+	       READ_ONCE(fgp_raw_plan_residual);
 }
 #endif
 
@@ -939,4 +970,699 @@ static int getpriority_hook_exit(void)
 		}
 	}
 	return err;
+}
+
+/*
+ * ----------------------------------------------------------------------------
+ * Near-island veneers and atomic batch publication for raw plan
+ * ----------------------------------------------------------------------------
+ */
+#define FGP_RAW_BRANCH_REACH	(128UL * 1024 * 1024)
+#define FGP_A64_B_OP		0x14000000u
+#define FGP_A64_BL_OP		0x94000000u
+#define FGP_A64_LDR_X16_LIT8	0x58000050u
+#define FGP_A64_BR_X16		0xd61f0200u
+
+#ifndef NUMA_NO_NODE
+#define NUMA_NO_NODE		(-1)
+#endif
+
+typedef void *(*fgp_vmalloc_range_fn)(unsigned long size, unsigned long align,
+				      unsigned long start, unsigned long end,
+				      gfp_t gfp_mask, pgprot_t prot,
+				      unsigned long vm_flags, int node,
+				      const void *caller);
+typedef int (*fgp_set_memory_fn)(unsigned long addr, int numpages);
+typedef void (*fgp_flush_icache_fn)(unsigned long start, unsigned long end);
+typedef int (*fgp_is_vmap_fn)(const void *addr);
+typedef int (*fgp_insn_patch_fn)(void *addr, u32 insn);
+
+static fgp_vmalloc_range_fn fgp_island_alloc_fn;
+static fgp_set_memory_fn fgp_island_ro_fn;
+static fgp_set_memory_fn fgp_island_x_fn;
+static fgp_flush_icache_fn fgp_island_flush_fn;
+static fgp_is_vmap_fn fgp_island_is_vmap_fn;
+static fgp_insn_patch_fn fgp_native_patch_insn_fn;
+static bool fgp_island_ops_ready;
+
+static noinline __nocfi int fgp_native_patch_insn(void *addr, u32 insn)
+{
+	return fgp_native_patch_insn_fn(addr, insn);
+}
+
+static noinline __nocfi int fgp_island_is_vmap(unsigned long va)
+{
+	return fgp_island_is_vmap_fn((const void *)va);
+}
+
+static noinline __nocfi int fgp_island_ro(unsigned long addr, int numpages)
+{
+	return fgp_island_ro_fn(addr, numpages);
+}
+
+static noinline __nocfi int fgp_island_x(unsigned long addr, int numpages)
+{
+	return fgp_island_x_fn(addr, numpages);
+}
+
+static noinline __nocfi void fgp_island_flush(unsigned long start,
+					      unsigned long end)
+{
+	fgp_island_flush_fn(start, end);
+}
+
+static noinline __nocfi void *fgp_island_vmalloc(unsigned long start,
+						 unsigned long end)
+{
+	return fgp_island_alloc_fn(PAGE_SIZE, PAGE_SIZE, start, end,
+				   GFP_KERNEL | __GFP_NOWARN, PAGE_KERNEL,
+				   VM_FLUSH_RESET_PERMS, NUMA_NO_NODE,
+				   __builtin_return_address(0));
+}
+
+static uintptr_t fgp_raw_lookup_symbol_addr(const char *name)
+{
+	struct fgp_find_ctx ctx;
+	uintptr_t addr;
+
+	if (!name || !*name)
+		return 0;
+	addr = kallsyms_lookup_name(name);
+	if (addr)
+		return addr;
+	if (READ_ONCE(fgp_has_lto_syms) == 0)
+		return 0;
+	if (fgp_find_symbol(name, &ctx, false, true) == 0 && ctx.addr)
+		return ctx.addr;
+	return 0;
+}
+
+static uintptr_t fgp_raw_lookup_callable(const char *name)
+{
+	uintptr_t addr = fgp_raw_lookup_symbol_addr(name);
+	uintptr_t jt;
+
+	if (!addr)
+		return 0;
+	jt = fgp_lookup_cfi_jt(name, addr);
+	return jt ? jt : addr;
+}
+
+static int fgp_raw_resolve_patch_insn(void)
+{
+	uintptr_t addr;
+
+	if (fgp_native_patch_insn_fn)
+		return 0;
+	addr = fgp_raw_lookup_callable("aarch64_insn_patch_text_nosync");
+	if (!addr)
+		return -EOPNOTSUPP;
+	fgp_native_patch_insn_fn = (fgp_insn_patch_fn)addr;
+	smp_wmb();
+	return 0;
+}
+
+static int fgp_raw_resolve_island_ops(void)
+{
+	if (fgp_island_ops_ready)
+		return 0;
+
+	if (fgp_raw_lookup_symbol_addr("kasan_alloc_module_shadow") ||
+	    fgp_raw_lookup_symbol_addr("kasan_module_alloc"))
+		return -EOPNOTSUPP;
+
+	fgp_island_ro_fn = (fgp_set_memory_fn)
+		fgp_raw_lookup_callable("set_memory_ro");
+	fgp_island_x_fn = (fgp_set_memory_fn)
+		fgp_raw_lookup_callable("set_memory_x");
+	fgp_island_flush_fn = (fgp_flush_icache_fn)
+		fgp_raw_lookup_callable("caches_clean_inval_pou");
+	if (!fgp_island_flush_fn)
+		fgp_island_flush_fn = (fgp_flush_icache_fn)
+			fgp_raw_lookup_callable("__flush_icache_range");
+	fgp_island_is_vmap_fn = (fgp_is_vmap_fn)
+		fgp_raw_lookup_callable("is_vmalloc_or_module_addr");
+	if (!fgp_island_ro_fn || !fgp_island_x_fn ||
+	    !fgp_island_flush_fn || !fgp_island_is_vmap_fn)
+		return -EOPNOTSUPP;
+
+	fgp_island_alloc_fn = (fgp_vmalloc_range_fn)
+		fgp_raw_lookup_callable("__vmalloc_node_range");
+	if (!fgp_island_alloc_fn)
+		fgp_island_alloc_fn = (fgp_vmalloc_range_fn)
+			fgp_raw_lookup_callable("__vmalloc_node_range_noprof");
+	if (!fgp_island_alloc_fn)
+		return -EOPNOTSUPP;
+
+	smp_wmb();
+	fgp_island_ops_ready = true;
+	return 0;
+}
+
+static bool fgp_island_valid_vmap_range(unsigned long start,
+					unsigned long end)
+{
+	return start < end && fgp_island_is_vmap(start) &&
+	       fgp_island_is_vmap(end - 1);
+}
+
+static bool fgp_island_clamp_vmap_range(unsigned long *start_p,
+					unsigned long *end_p)
+{
+	unsigned long start = ALIGN(*start_p, PAGE_SIZE);
+	unsigned long end = *end_p & PAGE_MASK;
+	bool lo_ok, hi_ok;
+
+	if (start >= end || end - start < 2 * PAGE_SIZE)
+		return false;
+	lo_ok = fgp_island_is_vmap(start);
+	hi_ok = fgp_island_is_vmap(end - 1);
+	if (!lo_ok && !hi_ok)
+		return false;
+	if (!lo_ok) {
+		unsigned long lo = start, hi = end - PAGE_SIZE;
+
+		while (lo + PAGE_SIZE < hi) {
+			unsigned long mid =
+				(lo + ((hi - lo) >> 1)) & PAGE_MASK;
+
+			if (fgp_island_is_vmap(mid))
+				hi = mid;
+			else
+				lo = mid;
+		}
+		start = hi;
+	} else if (!hi_ok) {
+		unsigned long lo = start, hi = end;
+
+		while (lo + PAGE_SIZE < hi) {
+			unsigned long mid =
+				(lo + ((hi - lo) >> 1)) & PAGE_MASK;
+
+			if (fgp_island_is_vmap(mid - 1))
+				lo = mid;
+			else
+				hi = mid;
+		}
+		end = lo;
+	}
+	if (start >= end || end - start < 2 * PAGE_SIZE ||
+	    !fgp_island_valid_vmap_range(start, end))
+		return false;
+	*start_p = start;
+	*end_p = end;
+	return true;
+}
+
+static void *fgp_island_try_range(unsigned long start, unsigned long end,
+				  void **exec_out)
+{
+	void *allocation;
+	unsigned long addr;
+
+	if (!fgp_island_clamp_vmap_range(&start, &end))
+		return NULL;
+	allocation = fgp_island_vmalloc(start, end);
+	if (!allocation)
+		return NULL;
+	addr = (unsigned long)allocation | (0xffUL << 56);
+	if (!IS_ALIGNED(addr, PAGE_SIZE) || addr < start ||
+	    addr > end - 2 * PAGE_SIZE) {
+		vfree(allocation);
+		return NULL;
+	}
+	*exec_out = (void *)addr;
+	return allocation;
+}
+
+static int fgp_near_island_alloc(uintptr_t min_site, uintptr_t max_site,
+				 void **mem_out, void **exec_out,
+				 size_t *size_out)
+{
+	unsigned long image_start, image_end, start, end;
+	void *allocation;
+	void *exec = NULL;
+	int rc;
+
+	if (!mem_out || !exec_out || !size_out)
+		return -EINVAL;
+	*mem_out = NULL;
+	*exec_out = NULL;
+	*size_out = 0;
+	if (!min_site || min_site > max_site ||
+	    (min_site & 3u) || (max_site & 3u))
+		return -EINVAL;
+	rc = fgp_raw_resolve_island_ops();
+	if (rc)
+		return rc;
+
+	image_start = fgp_raw_lookup_symbol_addr("_text");
+	image_end = fgp_raw_lookup_symbol_addr("_end");
+	if (!image_start || image_end <= image_start ||
+	    min_site < image_start || max_site >= image_end ||
+	    image_end > ULONG_MAX - 2 * PAGE_SIZE)
+		return -ENOEXEC;
+	if (max_site < FGP_RAW_BRANCH_REACH ||
+	    min_site > ULONG_MAX - FGP_RAW_BRANCH_REACH)
+		return -ERANGE;
+
+	start = ALIGN(max_site - FGP_RAW_BRANCH_REACH + PAGE_SIZE,
+		      PAGE_SIZE);
+	end = (min_site + FGP_RAW_BRANCH_REACH - PAGE_SIZE) & PAGE_MASK;
+	if (start >= end || end - start < 2 * PAGE_SIZE)
+		return -ERANGE;
+
+	image_start &= PAGE_MASK;
+	image_end = PAGE_ALIGN(image_end) + PAGE_SIZE;
+
+	allocation = fgp_island_try_range(start, min(end, image_start),
+					  &exec);
+	if (!allocation)
+		allocation = fgp_island_try_range(max(start, image_end), end,
+						  &exec);
+	if (!allocation)
+		return -ENOMEM;
+
+	*mem_out = allocation;
+	*exec_out = exec;
+	*size_out = PAGE_SIZE;
+	return 0;
+}
+
+static int fgp_near_island_write_veneer(void *dst, uintptr_t target)
+{
+	u32 code[2];
+	u64 addr = (u64)target;
+
+	if (!dst || ((unsigned long)dst & 7UL) ||
+	    !target || (target & 3u))
+		return -EINVAL;
+	code[0] = FGP_A64_LDR_X16_LIT8;
+	code[1] = FGP_A64_BR_X16;
+	memcpy(dst, code, sizeof(code));
+	memcpy((u8 *)dst + sizeof(code), &addr, sizeof(addr));
+	return 0;
+}
+
+static int fgp_near_island_seal(void *exec_addr, size_t size)
+{
+	unsigned long addr = (unsigned long)exec_addr;
+	int rc;
+
+	if (!exec_addr || size != PAGE_SIZE)
+		return -EINVAL;
+	fgp_island_flush(addr, addr + size);
+	rc = fgp_island_ro(addr, (int)(size / PAGE_SIZE));
+	if (rc)
+		return rc;
+	return fgp_island_x(addr, (int)(size / PAGE_SIZE));
+}
+
+static inline bool fgp_arm64_branch_is_link(u32 insn)
+{
+	return (insn & 0xFC000000u) == FGP_A64_BL_OP;
+}
+
+static u32 fgp_arm64_encode_branch(bool link, uintptr_t from, uintptr_t to)
+{
+	long off = (long)(to - from);
+
+	if ((off & 3) || off < -(1L << 27) || off >= (1L << 27))
+		return 0;
+	return (link ? FGP_A64_BL_OP : FGP_A64_B_OP) |
+	       (((u32)(off >> 2)) & 0x03FFFFFFu);
+}
+
+static bool fgp_raw_plan_has_site(const struct fgp_raw_plan *plan,
+				  uintptr_t pc)
+{
+	unsigned int i;
+
+	for (i = 0; i < plan->site_count; i++) {
+		if ((uintptr_t)plan->sites[i].addr == pc)
+			return true;
+	}
+	return false;
+}
+
+static int fgp_raw_plan_add_site(struct fgp_raw_plan *plan, uintptr_t pc,
+				 u32 insn)
+{
+	if (fgp_raw_plan_has_site(plan, pc))
+		return 0;
+	if (plan->site_count == plan->site_cap) {
+		unsigned int next = plan->site_cap ? plan->site_cap * 2 : 16;
+		struct fgp_raw_site *grown;
+
+		if (plan->sites)
+			grown = krealloc(plan->sites,
+					 next * sizeof(*plan->sites),
+					 GFP_KERNEL);
+		else
+			grown = kmalloc_array(next, sizeof(*plan->sites),
+					      GFP_KERNEL);
+		if (!grown)
+			return -ENOMEM;
+		plan->sites = grown;
+		plan->site_cap = next;
+	}
+	plan->sites[plan->site_count].addr = (void *)pc;
+	plan->sites[plan->site_count].orig_insn = insn;
+	plan->sites[plan->site_count].new_insn = 0;
+	plan->site_count++;
+	return 0;
+}
+
+static int fgp_raw_plan_add_range(struct fgp_raw_plan *plan, uintptr_t addr,
+				  size_t size)
+{
+	size_t off;
+
+	if (!plan || !addr || !size || (addr & 3u))
+		return -EINVAL;
+	for (off = 0; off + sizeof(u32) <= size; off += sizeof(u32)) {
+		uintptr_t pc = addr + off;
+		u32 insn;
+		uintptr_t dst;
+		long rc;
+
+		rc = copy_from_kernel_nofault(&insn, (const void *)pc,
+					      sizeof(insn));
+		if (rc)
+			return (int)rc;
+		if ((insn & 0xFC000000u) != FGP_A64_B_OP &&
+		    (insn & 0xFC000000u) != FGP_A64_BL_OP)
+			continue;
+		dst = arm64_branch_target(pc, insn);
+		if (dst != plan->orig_addr &&
+		    (!plan->alt_addr || dst != plan->alt_addr))
+			continue;
+		rc = fgp_raw_plan_add_site(plan, pc, insn);
+		if (rc)
+			return (int)rc;
+	}
+	return 0;
+}
+
+static int fgp_raw_plan_add_caller(struct fgp_raw_plan *plan,
+				   const char *name,
+				   unsigned int *sites_out)
+{
+	struct fgp_sym_info sym;
+	unsigned int before;
+	int rc;
+
+	if (sites_out)
+		*sites_out = 0;
+	if (!plan || !name || !*name)
+		return -EINVAL;
+	before = plan->site_count;
+	rc = fgp_resolve_symbol(name, &sym);
+	if (rc)
+		return rc;
+	rc = fgp_raw_plan_add_range(plan, sym.addr, sym.size);
+	if (rc)
+		return rc;
+	if (!strstr(name, ".cold")) {
+		char cold[128];
+		int n = snprintf(cold, sizeof(cold), "%s.cold", name);
+
+		if (n > 0 && (size_t)n < sizeof(cold)) {
+			struct fgp_sym_info csym;
+			int crc = fgp_resolve_symbol(cold, &csym);
+
+			if (crc == 0) {
+				crc = fgp_raw_plan_add_range(plan, csym.addr,
+							     csym.size);
+				if (crc)
+					return crc;
+			} else if (crc != -ENOENT) {
+				return crc;
+			}
+		}
+	}
+	if (sites_out)
+		*sites_out = plan->site_count - before;
+	return 0;
+}
+
+static void fgp_raw_plan_init(struct fgp_raw_plan *plan, uintptr_t orig_addr,
+			      uintptr_t alt_addr, uintptr_t hook_addr)
+{
+	memset(plan, 0, sizeof(*plan));
+	plan->orig_addr = orig_addr;
+	plan->alt_addr = alt_addr;
+	plan->hook_addr = hook_addr;
+}
+
+static void fgp_raw_plan_destroy(struct fgp_raw_plan *plan)
+{
+	if (!plan)
+		return;
+	kfree(plan->sites);
+	plan->sites = NULL;
+	plan->site_count = 0;
+	plan->site_cap = 0;
+	if (plan->island_present && plan->island_mem &&
+	    !plan->island_published && !plan->island_must_keep)
+		vfree(plan->island_mem);
+	plan->island_present = false;
+	plan->island_mem = NULL;
+	plan->island_exec = NULL;
+	plan->island_size = 0;
+}
+
+struct fgp_raw_batch_req {
+	struct fgp_raw_site *sites;
+	unsigned int count;
+	bool restore;
+	atomic_t cpu_count;
+	bool residual;
+	int result;
+};
+
+static int fgp_raw_batch_stopped(void *arg)
+{
+	struct fgp_raw_batch_req *r = arg;
+
+	if (atomic_inc_return(&r->cpu_count) == num_online_cpus()) {
+		unsigned int i;
+		int rc = 0;
+
+		for (i = 0; i < r->count; i++) {
+			u32 expected = r->restore ? r->sites[i].new_insn :
+						    r->sites[i].orig_insn;
+			u32 observed = 0;
+			long rr;
+
+			rr = copy_from_kernel_nofault(&observed,
+						      r->sites[i].addr,
+						      sizeof(observed));
+			if (rr) {
+				rc = (int)rr;
+				break;
+			}
+			if (observed != expected) {
+				rc = -EBUSY;
+				break;
+			}
+		}
+		if (rc == 0) {
+			for (i = 0; i < r->count; i++) {
+				u32 repl = r->restore ?
+						   r->sites[i].orig_insn :
+						   r->sites[i].new_insn;
+
+				rc = fgp_native_patch_insn(r->sites[i].addr,
+							   repl);
+				if (rc)
+					break;
+			}
+			if (rc) {
+				unsigned int j = i + 1;
+
+				while (j > 0) {
+					u32 old;
+					j--;
+					old = r->restore ?
+						      r->sites[j].new_insn :
+						      r->sites[j].orig_insn;
+					if (fgp_native_patch_insn(
+						    r->sites[j].addr, old))
+						r->residual = true;
+				}
+			}
+		}
+		r->result = rc;
+		atomic_inc(&r->cpu_count);
+	} else {
+		while (atomic_read(&r->cpu_count) <= num_online_cpus())
+			cpu_relax();
+	}
+	asm volatile("isb" ::: "memory");
+	return 0;
+}
+
+static int fgp_raw_batch_patch(struct fgp_raw_plan *plan, bool restore)
+{
+	struct fgp_raw_batch_req req;
+	unsigned int i;
+	int ret;
+
+	if (!plan || !plan->site_count)
+		return -EINVAL;
+	for (i = 0; i < plan->site_count; i++) {
+		if ((uintptr_t)plan->sites[i].addr & 3u)
+			return -EINVAL;
+	}
+	memset(&req, 0, sizeof(req));
+	req.sites = plan->sites;
+	req.count = plan->site_count;
+	req.restore = restore;
+	atomic_set(&req.cpu_count, 0);
+	req.result = 0;
+	req.residual = false;
+
+	ret = stop_machine(fgp_raw_batch_stopped, &req, cpu_online_mask);
+	if (req.residual) {
+		plan->island_must_keep = true;
+		WRITE_ONCE(fgp_raw_plan_residual, true);
+	}
+	if (ret)
+		return ret;
+	return req.result;
+}
+
+static int fgp_raw_plan_commit(struct fgp_raw_plan *plan)
+{
+	unsigned int i, veneer_count = 0;
+	uintptr_t min_site = 0, max_site = 0;
+	int rc;
+
+	if (!plan || !plan->orig_addr || !plan->hook_addr)
+		return -EINVAL;
+	if (!plan->site_count)
+		return -ENOENT;
+	if (plan->published)
+		return -EBUSY;
+
+	rc = fgp_raw_resolve_patch_insn();
+	if (rc)
+		return rc;
+
+	for (i = 0; i < plan->site_count; i++) {
+		struct fgp_raw_site *site = &plan->sites[i];
+		uintptr_t pc = (uintptr_t)site->addr;
+		bool link = fgp_arm64_branch_is_link(site->orig_insn);
+		u32 insn = fgp_arm64_encode_branch(link, pc, plan->hook_addr);
+
+		site->new_insn = insn;
+		if (insn)
+			continue;
+		veneer_count++;
+		if (!min_site || pc < min_site)
+			min_site = pc;
+		if (pc > max_site)
+			max_site = pc;
+	}
+
+	if (veneer_count) {
+		rc = fgp_near_island_alloc(min_site, max_site,
+					   &plan->island_mem,
+					   &plan->island_exec,
+					   &plan->island_size);
+		if (rc)
+			return rc;
+		plan->island_present = true;
+		rc = fgp_near_island_write_veneer(plan->island_exec,
+						  plan->hook_addr);
+		if (rc)
+			goto fail_island;
+		smp_wmb();
+		rc = fgp_near_island_seal(plan->island_exec,
+					  plan->island_size);
+		if (rc)
+			goto fail_island;
+		for (i = 0; i < plan->site_count; i++) {
+			struct fgp_raw_site *site = &plan->sites[i];
+			uintptr_t pc = (uintptr_t)site->addr;
+			bool link;
+
+			if (site->new_insn)
+				continue;
+			link = fgp_arm64_branch_is_link(site->orig_insn);
+			site->new_insn = fgp_arm64_encode_branch(
+				link, pc, (uintptr_t)plan->island_exec);
+			if (!site->new_insn) {
+				rc = -ERANGE;
+				goto fail_island;
+			}
+		}
+	}
+
+#ifdef MODULE
+	if (!try_module_get(THIS_MODULE)) {
+		rc = -ENODEV;
+		goto fail_island;
+	}
+	plan->module_ref = true;
+#endif
+
+	rc = fgp_raw_batch_patch(plan, false);
+	if (rc) {
+#ifdef MODULE
+		if (plan->module_ref) {
+			module_put(THIS_MODULE);
+			plan->module_ref = false;
+		}
+#endif
+		if (plan->island_must_keep)
+			return rc;
+		goto fail_island;
+	}
+	plan->published = true;
+	if (plan->island_present)
+		plan->island_published = true;
+	return 0;
+
+fail_island:
+#ifdef MODULE
+	if (plan->module_ref) {
+		module_put(THIS_MODULE);
+		plan->module_ref = false;
+	}
+#endif
+	if (plan->island_present && plan->island_mem &&
+	    !plan->island_must_keep)
+		vfree(plan->island_mem);
+	plan->island_present = false;
+	plan->island_mem = NULL;
+	plan->island_exec = NULL;
+	plan->island_size = 0;
+	return rc;
+}
+
+static int fgp_raw_plan_restore(struct fgp_raw_plan *plan)
+{
+	int rc;
+
+	if (!plan || !plan->site_count)
+		return 0;
+	if (!plan->published)
+		return -EINVAL;
+	rc = fgp_raw_resolve_patch_insn();
+	if (rc)
+		return rc;
+	rc = fgp_raw_batch_patch(plan, true);
+	if (rc)
+		return rc;
+	plan->site_count = 0;
+	plan->published = false;
+#ifdef MODULE
+	if (plan->module_ref) {
+		module_put(THIS_MODULE);
+		plan->module_ref = false;
+	}
+#endif
+	return 0;
 }
