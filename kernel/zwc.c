@@ -287,8 +287,23 @@ int fgp_zwc_set_layout(const struct fgp_layout *layout)
 #if !FGP_ZWC_RANDSTRUCT
 static bool fgp_zwc_runtime_has_btf(void)
 {
-	return kallsyms_lookup_name("__start_BTF") != 0 ||
-	       kallsyms_lookup_name("btf_vmlinux") != 0;
+	uintptr_t start = kallsyms_lookup_name("__start_BTF");
+	uintptr_t stop = kallsyms_lookup_name("__stop_BTF");
+	uintptr_t btf_var = kallsyms_lookup_name("btf_vmlinux");
+	void *btf_ptr = NULL;
+
+	if (start && stop && stop > start)
+		return true;
+	/*
+	 * btf_vmlinux is a plain global even on kernels built without vmlinux
+	 * BTF (it stays NULL), so only trust it when it points to a parsed BTF
+	 * object.  The sysfs file comes from the same vmlinux BTF data.
+	 */
+	if (btf_var &&
+	    copy_from_kernel_nofault(&btf_ptr, (const void *)btf_var,
+				     sizeof(btf_ptr)) == 0 && btf_ptr)
+		return true;
+	return false;
 }
 #endif
 
