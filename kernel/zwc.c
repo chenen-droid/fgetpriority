@@ -47,6 +47,7 @@
 #define FGP_ZWC_MAX_COMPS	256u
 #define FGP_ZWC_MAX_BASE	128u
 #define FGP_ZWC_BASE_STEPS	256u
+#define FGP_HIDE_BASE_BYTES	512u
 
 #define FGP_ZWC_KIND_MASK	0x0fu
 #define FGP_ZWC_SUSPICIOUS	0x80u
@@ -209,13 +210,27 @@ static void fgp_zwc_use_natural_layout(void)
 #endif
 }
 
-static inline bool fgp_zwc_untrusted(void)
+static inline bool fgp_zwc_appid_untrusted(int appid)
 {
-	int appid = getpriority_normalize_appid((int)current_uid().val);
-
 	return (appid >= MIN_APP_PROCESS_UID && appid <= MAX_APP_PROCESS_UID) ||
 	       (appid >= MIN_ISOLATED_PROCESS_UID &&
 		appid <= MAX_ISOLATED_PROCESS_UID);
+}
+
+/*
+ * Only consult the birth-identity tag for isolated processes.  A root process
+ * forked from an app keeps that app's tag, and must not inherit its hiding
+ * rules (or zero-width restrictions) after dropping out of the app range.
+ */
+static inline int fgp_zwc_caller_appid(void)
+{
+	int uid = (int)current_uid().val;
+	int appid = getpriority_normalize_appid(uid);
+
+	if (appid >= MIN_ISOLATED_PROCESS_UID &&
+	    appid <= MAX_ISOLATED_PROCESS_UID)
+		return getpriority_caller_appid(uid);
+	return appid;
 }
 
 /*
@@ -404,6 +419,205 @@ static bool fgp_zwc_seq_blocked(const struct fgp_zwc_parse *st)
 	return false;
 }
 
+/*
+ * Hide ordinary (non-zero-width) Android/{data,obb,media}/<pkg> lookups whose
+ * package is hidden from the caller by the HMA-OSS pair table.  Package names
+ * come from the name table synced over netlink.
+ */
+struct fgp_hide_parse {
+	unsigned char kinds[FGP_ZWC_MAX_COMPS];
+	unsigned int n;
+	bool blocked;
+	bool overflow;
+};
+
+struct fgp_hide_base {
+	unsigned char kinds[FGP_ZWC_MAX_BASE];
+	unsigned short offs[FGP_ZWC_MAX_BASE];
+	unsigned char lens[FGP_ZWC_MAX_BASE];
+	unsigned int used;
+	char bytes[FGP_HIDE_BASE_BYTES];
+};
+
+static void fgp_hide_push(struct fgp_hide_parse *st, const char *raw,
+			  unsigned int len, unsigned char enc,
+			  int caller_appid)
+{
+	unsigned int idx, prev_kind, prev2_kind, target;
+
+	if (st->n >= FGP_ZWC_MAX_COMPS) {
+		st->overflow = true;
+		return;
+	}
+	idx = st->n++;
+	st->kinds[idx] = enc;
+	if (st->blocked || idx < 2)
+		return;
+
+	prev2_kind = st->kinds[idx - 2] & FGP_ZWC_KIND_MASK;
+	prev_kind = st->kinds[idx - 1] & FGP_ZWC_KIND_MASK;
+	if (prev2_kind != FGP_ZWC_KIND_ANDROID || !fgp_zwc_dir_kind(prev_kind))
+		return;
+	if ((st->kinds[idx - 2] | st->kinds[idx - 1] | enc) &
+	    FGP_ZWC_SUSPICIOUS)
+		return;
+	if (!raw || !len || len > FGP_NAME_MAX_LEN)
+		return;
+
+	target = fgp_policy_appid_by_name_ci(raw, len);
+	if (target && (int)target != caller_appid &&
+	    fgp_policy_should_hide((unsigned int)caller_appid, target))
+		st->blocked = true;
+}
+
+static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
+			       unsigned int len, int caller_appid)
+{
+	unsigned int i = 0;
+
+	while (i < len) {
+		unsigned int start, end, clen;
+
+		while (i < len && s[i] == '/')
+			i++;
+		if (i >= len)
+			break;
+		start = i;
+		while (i < len && s[i] != '/')
+			i++;
+		end = i;
+		clen = end - start;
+
+		if (clen == 1 && s[start] == '.')
+			continue;
+		if (clen == 2 && s[start] == '.' && s[start + 1] == '.') {
+			if (st->n)
+				st->n--;
+			continue;
+		}
+		fgp_hide_push(st, s + start, clen,
+			      fgp_zwc_classify(s + start, clen),
+			      caller_appid);
+	}
+}
+
+static unsigned int fgp_hide_collect_base(struct dentry *dentry,
+					  struct fgp_hide_base *base)
+{
+	struct dentry *cur = dentry;
+	unsigned int off = READ_ONCE(fgp_zwc_dentry_parent_off);
+	unsigned int count = 0;
+	unsigned int steps = 0;
+	void (*take)(struct name_snapshot *, struct dentry *) =
+		READ_ONCE(fgp_zwc_take_name_fn);
+	void (*release)(struct name_snapshot *) =
+		READ_ONCE(fgp_zwc_release_name_fn);
+
+	base->used = 0;
+	if (!take || !release)
+		return 0;
+
+	rcu_read_lock();
+	while (fgp_zwc_ptr_ok(cur) && steps < FGP_ZWC_BASE_STEPS) {
+		struct name_snapshot snap;
+		struct dentry *parent;
+
+		steps++;
+		take(&snap, cur);
+		if (snap.name.name && snap.name.len &&
+		    !(snap.name.len == 1 && snap.name.name[0] == '/')) {
+			if (count >= FGP_ZWC_MAX_BASE) {
+				release(&snap);
+				break;
+			}
+			base->kinds[count] =
+				fgp_zwc_classify(snap.name.name, snap.name.len);
+			if (snap.name.len <= FGP_NAME_MAX_LEN &&
+			    snap.name.len <= FGP_HIDE_BASE_BYTES - base->used) {
+				memcpy(base->bytes + base->used,
+				       snap.name.name, snap.name.len);
+				base->offs[count] = base->used;
+				base->lens[count] =
+					(unsigned char)snap.name.len;
+				base->used += snap.name.len;
+			} else {
+				base->offs[count] = 0;
+				base->lens[count] = 0;
+			}
+			count++;
+		}
+		release(&snap);
+
+		parent = (struct dentry *)fgp_zwc_read_ptr(cur, off);
+		if (!fgp_zwc_ptr_ok(parent) || parent == cur)
+			break;
+		cur = parent;
+	}
+	rcu_read_unlock();
+	return count;
+}
+
+static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
+					     int caller_appid)
+{
+	struct fgp_hide_parse st;
+	unsigned int len;
+	bool ended = false;
+
+	if (!fgp_policy_caller_has_rules((unsigned int)caller_appid))
+		return false;
+
+	for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
+		if (!name[len]) {
+			ended = true;
+			break;
+		}
+	}
+	if (!ended)
+		return true;
+
+	st.n = 0;
+	st.blocked = false;
+	st.overflow = false;
+
+	if (READ_ONCE(fgp_zwc_layout_ready) && nd && fgp_zwc_ptr_ok(nd)) {
+		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
+		bool use_base = name[0] != '/';
+
+		if (!use_base) {
+			unsigned int flags = fgp_zwc_read_u32(nd, flags_off);
+
+			if (flags & LOOKUP_IN_ROOT)
+				use_base = true;
+		}
+		if (use_base) {
+			unsigned int dentry_off =
+				READ_ONCE(fgp_zwc_nd_dentry_off);
+			struct dentry *base = (struct dentry *)
+				fgp_zwc_read_ptr(nd, dentry_off);
+
+			if (fgp_zwc_ptr_ok(base)) {
+				struct fgp_hide_base hb;
+				unsigned int count;
+				int k;
+
+				count = fgp_hide_collect_base(base, &hb);
+				for (k = (int)count - 1; k >= 0; k--) {
+					const char *raw = hb.lens[k] ?
+						hb.bytes + hb.offs[k] : NULL;
+
+					fgp_hide_push(&st, raw, hb.lens[k],
+						      hb.kinds[k],
+						      caller_appid);
+				}
+			}
+		}
+	}
+
+	fgp_hide_parse_str(&st, name, len, caller_appid);
+	return st.blocked || st.overflow;
+}
+
 static bool fgp_zwc_should_block(const char *name, void *nd)
 {
 	struct fgp_zwc_parse st;
@@ -411,11 +625,15 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 	bool suspicious = false;
 	bool ended = false;
 	bool use_base = false;
+	int caller_appid;
 
 	if (unlikely(!name || IS_ERR(name)))
 		return false;
-	if (!fgp_zwc_untrusted())
+	caller_appid = fgp_zwc_caller_appid();
+	if (!fgp_zwc_appid_untrusted(caller_appid))
 		return false;
+	if (fgp_zwc_should_hide_pkg(name, nd, caller_appid))
+		return true;
 
 	for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
 		unsigned char c = (unsigned char)name[len];

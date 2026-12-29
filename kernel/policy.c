@@ -160,6 +160,52 @@ static unsigned int fgp_policy_appid_by_name(const char *name,
 	return appid;
 }
 
+/*
+ * Case-insensitive package name lookup for storage path components.  Shared
+ * storage is commonly case-insensitive and Android package names are ASCII.
+ */
+static unsigned int fgp_policy_appid_by_name_ci(const char *name,
+						unsigned int len)
+{
+	struct fgp_names *names;
+	const char *strings;
+	unsigned int appid = 0;
+	unsigned int i;
+
+	if (!name || !len || len > FGP_NAME_MAX_LEN)
+		return 0;
+
+	rcu_read_lock();
+	names = rcu_dereference(fgp_active_names);
+	if (names) {
+		strings = fgp_names_strings(names);
+		for (i = 0; i < names->count; i++) {
+			const struct fgp_name_entry *ent = &names->entries[i];
+			unsigned int j;
+
+			if (ent->len != len)
+				continue;
+			for (j = 0; j < len; j++) {
+				char a = strings[ent->off + j];
+				char b = name[j];
+
+				if (a >= 'A' && a <= 'Z')
+					a += 'a' - 'A';
+				if (b >= 'A' && b <= 'Z')
+					b += 'a' - 'A';
+				if (a != b)
+					break;
+			}
+			if (j == len) {
+				appid = ent->appid;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return appid;
+}
+
 static int fgp_genl_version_ok(struct genl_info *info)
 {
 	return info->genlhdr->version == FGP_GENL_VERSION ? 0 :

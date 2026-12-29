@@ -16,12 +16,21 @@ pub struct Resolved {
 }
 
 fn build_names(pairs: &[Pair], db: &PackageDb) -> Vec<NameEntry> {
-    let callers: BTreeSet<u32> = pairs.iter().map(|pair| pair.caller).collect();
+    // Callers are needed for isolated-process owner resolution; targets are
+    // needed by the kernel to match Android/{data,obb,media}/<pkg> paths.
+    let mut appids = BTreeSet::new();
+    for pair in pairs {
+        appids.insert(pair.caller);
+        appids.insert(pair.target);
+    }
     let mut names = Vec::new();
-    for appid in callers {
-        if let Some(package) = db.entries().iter().find(|pkg| pkg.appid == appid) {
+    let mut seen = BTreeSet::new();
+    for package in db.entries() {
+        if appids.contains(&package.appid)
+            && seen.insert((package.appid, package.name.as_str()))
+        {
             names.push(NameEntry {
-                appid,
+                appid: package.appid,
                 name: package.name.clone(),
             });
         }

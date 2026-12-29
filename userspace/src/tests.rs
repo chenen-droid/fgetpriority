@@ -420,6 +420,35 @@ fn system_flags_are_only_requested_when_an_installed_whitelist_needs_them() {
 }
 
 #[test]
+fn resolved_names_cover_callers_targets_and_shared_appid_packages() {
+    let fixture = Fixture::new("names");
+    let root = fixture.0.join("misc");
+    fs::create_dir_all(&root).unwrap();
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.black":{"extraAppList":["com.target.extra"]}}}"#,
+    );
+    let mut db = sample_db();
+    // A second package sharing the target's appId must keep its own name so
+    // its Android/data directory can be matched by the kernel.
+    db.add("com.target.alias", 10200);
+    let resolved = sync::resolve_with(&[root], || Ok(db)).unwrap();
+    let names: Vec<(u32, &str)> = resolved
+        .names
+        .iter()
+        .map(|entry| (entry.appid, entry.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (10100, "com.caller.black"),
+            (10200, "com.target.extra"),
+            (10200, "com.target.alias"),
+        ]
+    );
+}
+
+#[test]
 fn package_database_parses_all_sources() {
     let mut db = PackageDb::new();
     let list = b"# comment line\n\
