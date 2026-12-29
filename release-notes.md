@@ -1,4 +1,4 @@
-## v0.0.13
+## v0.0.14
 
 ### 中文更新日志
 
@@ -8,6 +8,7 @@
 - 内核：启用 RANDSTRUCT 的内核不会猜测偏移，仍然要求 BTF；缺少 BTF 时保持「⚠️零宽」提示。
 - 内核：使用天然布局回退时会在 `dmesg` 输出 `zwc: randstruct disabled, natural layout fallback active`，便于排查。
 - 模块卡片与执行页：无 BTF 的非 RANDSTRUCT 内核（如 Android 12 5.10）现在显示 `✅零宽` 与 `✅ 零宽  热补丁模式`。
+- 模块：修复模块已加载且自隐藏、更新后 `.loaded_boot` 标记丢失时，再次执行 `service.sh` 误报「内核模块加载失败」的问题。
 
 ### English Changelog
 
@@ -17,3 +18,4 @@ This update adds a natural struct layout fallback for non-RANDSTRUCT kernels wit
 - Kernel: RANDSTRUCT kernels never guess offsets and still require BTF; without BTF they keep the zero-width warning state.
 - Kernel: the fallback logs `zwc: randstruct disabled, natural layout fallback active` in `dmesg` for diagnostics.
 - Module card and Action page: non-RANDSTRUCT kernels without BTF (such as Android 12 5.10) now show `✅Zero-width` and `✅ Zero-width  Raw hook`.
+- Module: fixed a false "Kernel module failed to load" report when `service.sh` runs again after the module is already loaded (self-hidden from `lsmod`, and the update dropped the `.loaded_boot` marker).

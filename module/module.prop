@@ -1,6 +1,6 @@
 id=fgetpriority-next
 name=fgetpriority-next
-version=v0.0.13
+version=v0.0.14
 versionCode=14
 author=xx, frknkrc44, chenen-droid
 description=HMA-OSS rule sync for fgetpriority. Reboot after installation.
