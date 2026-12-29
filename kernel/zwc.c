@@ -234,6 +234,21 @@ static inline int fgp_zwc_caller_appid(void)
 }
 
 /*
+ * Absolute paths outside shared storage cannot reach Android/data.  Skip
+ * only paths with a canonical-looking root; any "."/".." component falls
+ * back to full parsing so path tricks cannot bypass the hide check.
+ */
+static bool fgp_zwc_storage_prefix(const char *name)
+{
+	while (name[0] == '/')
+		name++;
+	return !strncmp(name, "storage/", 8) ||
+	       !strncmp(name, "sdcard/", 7) ||
+	       !strncmp(name, "mnt/", 4) ||
+	       !strncmp(name, "data/media/", 11);
+}
+
+/*
  * Turn a path component into a compact descriptor.  The ASCII skeleton has
  * every non-printable/non-ASCII byte removed; a match against Android/data
  * directory names is only meaningful when the suspicious bit is set, which
@@ -470,13 +485,45 @@ static void fgp_hide_push(struct fgp_hide_parse *st, const char *raw,
 		st->blocked = true;
 }
 
+static inline bool fgp_hide_ascii_eq(const char *s, const char *lower,
+				     unsigned int len)
+{
+	unsigned int i;
+
+	for (i = 0; i < len; i++) {
+		char c = s[i];
+
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+		if (c != lower[i])
+			return false;
+	}
+	return true;
+}
+
+/* Pure ASCII path: only the four known directory names need byte compares. */
+static unsigned char fgp_hide_classify_ascii(const char *s, unsigned int len)
+{
+	if (len == 7 && fgp_hide_ascii_eq(s, "android", 7))
+		return FGP_ZWC_KIND_ANDROID;
+	if (len == 4 && fgp_hide_ascii_eq(s, "data", 4))
+		return FGP_ZWC_KIND_DATA;
+	if (len == 3 && fgp_hide_ascii_eq(s, "obb", 3))
+		return FGP_ZWC_KIND_OBB;
+	if (len == 5 && fgp_hide_ascii_eq(s, "media", 5))
+		return FGP_ZWC_KIND_MEDIA;
+	return FGP_ZWC_KIND_OTHER;
+}
+
 static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
-			       unsigned int len, int caller_appid)
+			       unsigned int len, int caller_appid,
+			       bool path_ascii)
 {
 	unsigned int i = 0;
 
 	while (i < len) {
 		unsigned int start, end, clen;
+		unsigned char enc;
 
 		while (i < len && s[i] == '/')
 			i++;
@@ -495,9 +542,9 @@ static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
 				st->n--;
 			continue;
 		}
-		fgp_hide_push(st, s + start, clen,
-			      fgp_zwc_classify(s + start, clen),
-			      caller_appid);
+		enc = path_ascii ? fgp_hide_classify_ascii(s + start, clen) :
+				   fgp_zwc_classify(s + start, clen);
+		fgp_hide_push(st, s + start, clen, enc, caller_appid);
 	}
 }
 
@@ -558,63 +605,63 @@ static unsigned int fgp_hide_collect_base(struct dentry *dentry,
 }
 
 static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
-					     int caller_appid)
+					     int caller_appid, unsigned int len,
+					     bool ended, bool suspicious,
+					     bool path_dots, bool ruled)
 {
 	struct fgp_hide_parse st;
-	unsigned int len;
-	bool ended = false;
+	bool use_base = false;
+	bool layout_ok;
 
-	if (!fgp_policy_caller_has_rules((unsigned int)caller_appid))
+	if (!ruled)
 		return false;
-
-	for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
-		if (!name[len]) {
-			ended = true;
-			break;
-		}
-	}
 	if (!ended)
 		return true;
 
-	st.n = 0;
-	st.blocked = false;
-	st.overflow = false;
-
-	if (READ_ONCE(fgp_zwc_layout_ready) && nd && fgp_zwc_ptr_ok(nd)) {
+	layout_ok = READ_ONCE(fgp_zwc_layout_ready) && nd &&
+		    fgp_zwc_ptr_ok(nd);
+	if (layout_ok) {
 		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
-		bool use_base = name[0] != '/';
 
+		use_base = name[0] != '/';
 		if (!use_base) {
 			unsigned int flags = fgp_zwc_read_u32(nd, flags_off);
 
 			if (flags & LOOKUP_IN_ROOT)
 				use_base = true;
 		}
-		if (use_base) {
-			unsigned int dentry_off =
-				READ_ONCE(fgp_zwc_nd_dentry_off);
-			struct dentry *base = (struct dentry *)
-				fgp_zwc_read_ptr(nd, dentry_off);
+	}
+	/* Absolute paths outside shared storage cannot reach Android/data. */
+	if (name[0] == '/' && !use_base && !path_dots &&
+	    !fgp_zwc_storage_prefix(name))
+		return false;
 
-			if (fgp_zwc_ptr_ok(base)) {
-				struct fgp_hide_base hb;
-				unsigned int count;
-				int k;
+	st.n = 0;
+	st.blocked = false;
+	st.overflow = false;
 
-				count = fgp_hide_collect_base(base, &hb);
-				for (k = (int)count - 1; k >= 0; k--) {
-					const char *raw = hb.lens[k] ?
-						hb.bytes + hb.offs[k] : NULL;
+	if (use_base) {
+		unsigned int dentry_off = READ_ONCE(fgp_zwc_nd_dentry_off);
+		struct dentry *base = (struct dentry *)
+			fgp_zwc_read_ptr(nd, dentry_off);
 
-					fgp_hide_push(&st, raw, hb.lens[k],
-						      hb.kinds[k],
-						      caller_appid);
-				}
+		if (fgp_zwc_ptr_ok(base)) {
+			struct fgp_hide_base hb;
+			unsigned int count;
+			int k;
+
+			count = fgp_hide_collect_base(base, &hb);
+			for (k = (int)count - 1; k >= 0; k--) {
+				const char *raw = hb.lens[k] ?
+					hb.bytes + hb.offs[k] : NULL;
+
+				fgp_hide_push(&st, raw, hb.lens[k],
+					      hb.kinds[k], caller_appid);
 			}
 		}
 	}
 
-	fgp_hide_parse_str(&st, name, len, caller_appid);
+	fgp_hide_parse_str(&st, name, len, caller_appid, !suspicious);
 	return st.blocked || st.overflow;
 }
 
@@ -625,6 +672,7 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 	bool suspicious = false;
 	bool ended = false;
 	bool use_base = false;
+	bool ruled, path_dots = false;
 	int caller_appid;
 
 	if (unlikely(!name || IS_ERR(name)))
@@ -632,19 +680,53 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 	caller_appid = fgp_zwc_caller_appid();
 	if (!fgp_zwc_appid_untrusted(caller_appid))
 		return false;
-	if (fgp_zwc_should_hide_pkg(name, nd, caller_appid))
-		return true;
 
-	for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
-		unsigned char c = (unsigned char)name[len];
+	ruled = fgp_policy_caller_has_rules((unsigned int)caller_appid);
+	if (unlikely(ruled)) {
+		unsigned int comp_start = 0;
 
-		if (!c) {
-			ended = true;
-			break;
+		for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
+			unsigned char c = (unsigned char)name[len];
+
+			if (!c) {
+				ended = true;
+				break;
+			}
+			if (c < 0x20 || c > 0x7e)
+				suspicious = true;
+			if (c == '/') {
+				unsigned int clen = len - comp_start;
+
+				if ((clen == 1 && name[comp_start] == '.') ||
+				    (clen == 2 && name[comp_start] == '.' &&
+				     name[comp_start + 1] == '.'))
+					path_dots = true;
+				comp_start = len + 1;
+			}
 		}
-		if (c < 0x20 || c > 0x7e)
-			suspicious = true;
+		if (ended) {
+			unsigned int clen = len - comp_start;
+
+			if ((clen == 1 && name[comp_start] == '.') ||
+			    (clen == 2 && name[comp_start] == '.' &&
+			     name[comp_start + 1] == '.'))
+				path_dots = true;
+		}
+	} else {
+		for (len = 0; len < FGP_ZWC_PATH_MAX; len++) {
+			unsigned char c = (unsigned char)name[len];
+
+			if (!c) {
+				ended = true;
+				break;
+			}
+			if (c < 0x20 || c > 0x7e)
+				suspicious = true;
+		}
 	}
+	if (fgp_zwc_should_hide_pkg(name, nd, caller_appid, len, ended,
+				    suspicious, path_dots, ruled))
+		return true;
 	if (!suspicious)
 		return false;
 	if (!ended)
