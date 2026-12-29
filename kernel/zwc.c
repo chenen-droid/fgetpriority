@@ -94,11 +94,40 @@ struct fgp_zwc_nameidata_prefix {
 #define FGP_ZWC_NATURAL_DENTRY_PARENT_OFF \
 	offsetof(struct dentry, d_parent)
 
-/* Layout offsets come from BTF userspace, or natural layout if randstruct off. */
-static unsigned int fgp_zwc_nd_dentry_off;
-static unsigned int fgp_zwc_nd_flags_off;
-static unsigned int fgp_zwc_dentry_parent_off;
-static bool fgp_zwc_layout_ready;
+/*
+ * Layout offsets come from BTF userspace, or natural layout if randstruct off.
+ * They are packed into one 64-bit word so a reader takes a consistent snapshot
+ * even when userspace replaces a tentative natural preset with the real BTF
+ * layout: bits 0..10 nd_dentry_off, 11..21 nd_flags_off, 22..31 d_parent_off,
+ * bit 63 valid.
+ */
+#define FGP_ZWC_LAYOUT_VALID	(1ULL << 63)
+#define FGP_ZWC_LAYOUT_D_MASK	0x7ffULL
+#define FGP_ZWC_LAYOUT_F_MASK	0x7ffULL
+#define FGP_ZWC_LAYOUT_P_MASK	0x3ffULL
+
+struct fgp_zwc_layout {
+	unsigned int nd_dentry_off;
+	unsigned int nd_flags_off;
+	unsigned int dentry_parent_off;
+};
+
+static u64 fgp_zwc_layout_word;
+static bool fgp_zwc_layout_natural;
+
+static inline bool fgp_zwc_layout_snapshot(struct fgp_zwc_layout *layout)
+{
+	u64 word = READ_ONCE(fgp_zwc_layout_word);
+
+	if (!(word & FGP_ZWC_LAYOUT_VALID))
+		return false;
+	layout->nd_dentry_off = (unsigned int)(word & FGP_ZWC_LAYOUT_D_MASK);
+	layout->nd_flags_off =
+		(unsigned int)((word >> 11) & FGP_ZWC_LAYOUT_F_MASK);
+	layout->dentry_parent_off =
+		(unsigned int)((word >> 22) & FGP_ZWC_LAYOUT_P_MASK);
+	return true;
+}
 
 static struct fgp_raw_plan raw_zwc_plan;
 static struct kprobe *fgp_zwc_kp;
@@ -138,6 +167,7 @@ static inline unsigned int fgp_zwc_read_u32(const void *base,
 
 unsigned int fgp_zwc_state(void)
 {
+	struct fgp_zwc_layout layout = { 0 };
 	unsigned int mode;
 	bool base_ready;
 
@@ -148,11 +178,45 @@ unsigned int fgp_zwc_state(void)
 	else
 		mode = FGP_ZWC_MODE_OFF;
 
-	base_ready = READ_ONCE(fgp_zwc_layout_ready) &&
+	base_ready = fgp_zwc_layout_snapshot(&layout) &&
 		     READ_ONCE(fgp_zwc_take_name_fn) &&
 		     READ_ONCE(fgp_zwc_release_name_fn);
 	return (mode << FGP_ZWC_MODE_SHIFT) |
 	       (base_ready ? FGP_ZWC_LAYOUT_READY : 0u);
+}
+
+static int fgp_zwc_install_layout(const struct fgp_layout *layout,
+				  bool natural)
+{
+	u64 word, old;
+
+	word = ((u64)layout->nameidata_dentry_off & FGP_ZWC_LAYOUT_D_MASK) |
+	       (((u64)layout->nameidata_flags_off & FGP_ZWC_LAYOUT_F_MASK) << 11) |
+	       (((u64)layout->dentry_parent_off & FGP_ZWC_LAYOUT_P_MASK) << 22) |
+	       FGP_ZWC_LAYOUT_VALID;
+	old = READ_ONCE(fgp_zwc_layout_word);
+	if (old & FGP_ZWC_LAYOUT_VALID) {
+		if (old == word) {
+			if (!natural)
+				WRITE_ONCE(fgp_zwc_layout_natural, false);
+			return 0;
+		}
+		/*
+		 * The natural preset is only a guess from the module build
+		 * configuration.  The BTF layout describes the running kernel
+		 * and is authoritative, so it may replace a natural preset.
+		 * Conflicting BTF layouts are rejected.
+		 */
+		if (natural || !READ_ONCE(fgp_zwc_layout_natural))
+			return -EBUSY;
+	}
+
+	WRITE_ONCE(fgp_zwc_layout_natural, natural);
+	WRITE_ONCE(fgp_zwc_layout_word, word);
+	pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u%s)\n",
+		layout->nameidata_dentry_off, layout->nameidata_flags_off,
+		layout->dentry_parent_off, natural ? ", natural" : "");
+	return 0;
 }
 
 int fgp_zwc_set_layout(const struct fgp_layout *layout)
@@ -169,31 +233,24 @@ int fgp_zwc_set_layout(const struct fgp_layout *layout)
 	    layout->dentry_parent_off > 512u)
 		return -EINVAL;
 
-	if (READ_ONCE(fgp_zwc_layout_ready)) {
-		if (READ_ONCE(fgp_zwc_nd_dentry_off) !=
-			    layout->nameidata_dentry_off ||
-		    READ_ONCE(fgp_zwc_nd_flags_off) !=
-			    layout->nameidata_flags_off ||
-		    READ_ONCE(fgp_zwc_dentry_parent_off) !=
-			    layout->dentry_parent_off)
-			return -EBUSY;
-		return 0;
-	}
+	return fgp_zwc_install_layout(layout, false);
+}
 
-	WRITE_ONCE(fgp_zwc_nd_dentry_off, layout->nameidata_dentry_off);
-	WRITE_ONCE(fgp_zwc_nd_flags_off, layout->nameidata_flags_off);
-	WRITE_ONCE(fgp_zwc_dentry_parent_off, layout->dentry_parent_off);
-	smp_wmb();
-	WRITE_ONCE(fgp_zwc_layout_ready, true);
-	pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u)\n",
-		layout->nameidata_dentry_off, layout->nameidata_flags_off,
-		layout->dentry_parent_off);
-	return 0;
+/*
+ * Older kernels may lack vmlinux BTF; check for its symbols at runtime
+ * instead of trusting the module build configuration.  When BTF exists we
+ * wait for the userspace layout and never rely on the natural preset, so a
+ * running kernel with a different config (RANDSTRUCT, LOCKDEP, PREEMPT_RT)
+ * cannot get wrong offsets baked in before userspace reports the real ones.
+ */
+static bool fgp_zwc_runtime_has_btf(void)
+{
+	return kallsyms_lookup_name("__start_BTF") != 0 ||
+	       kallsyms_lookup_name("btf_vmlinux") != 0;
 }
 
 static void fgp_zwc_use_natural_layout(void)
 {
-#if !FGP_ZWC_RANDSTRUCT
 	const struct fgp_layout layout = {
 		.version = FGP_LAYOUT_VERSION,
 		.nameidata_dentry_off = FGP_ZWC_NATURAL_ND_DENTRY_OFF,
@@ -202,12 +259,20 @@ static void fgp_zwc_use_natural_layout(void)
 	};
 	int ret;
 
-	ret = fgp_zwc_set_layout(&layout);
+#if FGP_ZWC_RANDSTRUCT
+	pr_warn("zwc: randstruct build; waiting for BTF layout\n");
+	return;
+#else
+	if (fgp_zwc_runtime_has_btf()) {
+		pr_info("zwc: vmlinux BTF present; waiting for userspace layout\n");
+		return;
+	}
+#endif
+	ret = fgp_zwc_install_layout(&layout, true);
 	if (ret)
 		pr_warn("zwc: natural layout fallback failed: %d\n", ret);
 	else
 		pr_info("zwc: natural layout ready (randstruct disabled)\n");
-#endif
 }
 
 static inline bool fgp_zwc_appid_untrusted(int appid)
@@ -366,11 +431,11 @@ static void fgp_zwc_parse_str(struct fgp_zwc_parse *st, const char *s,
  * from BTF so randomized struct layouts are safe.
  */
 static unsigned int fgp_zwc_collect_base(struct dentry *dentry,
+					 unsigned int off,
 					 unsigned char *rev,
 					 unsigned int max, bool *overflow)
 {
 	struct dentry *cur = dentry;
-	unsigned int off = READ_ONCE(fgp_zwc_dentry_parent_off);
 	unsigned int count = 0;
 	unsigned int steps = 0;
 	void (*take)(struct name_snapshot *, struct dentry *) =
@@ -549,10 +614,10 @@ static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
 }
 
 static unsigned int fgp_hide_collect_base(struct dentry *dentry,
+					  unsigned int off,
 					  struct fgp_hide_base *base)
 {
 	struct dentry *cur = dentry;
-	unsigned int off = READ_ONCE(fgp_zwc_dentry_parent_off);
 	unsigned int count = 0;
 	unsigned int steps = 0;
 	void (*take)(struct name_snapshot *, struct dentry *) =
@@ -610,6 +675,7 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 					     bool path_dots, bool ruled)
 {
 	struct fgp_hide_parse st;
+	struct fgp_zwc_layout layout = { 0 };
 	bool use_base = false;
 	bool layout_ok;
 
@@ -618,14 +684,13 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 	if (!ended)
 		return true;
 
-	layout_ok = READ_ONCE(fgp_zwc_layout_ready) && nd &&
+	layout_ok = fgp_zwc_layout_snapshot(&layout) && nd &&
 		    fgp_zwc_ptr_ok(nd);
 	if (layout_ok) {
-		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
-
 		use_base = name[0] != '/';
 		if (!use_base) {
-			unsigned int flags = fgp_zwc_read_u32(nd, flags_off);
+			unsigned int flags =
+				fgp_zwc_read_u32(nd, layout.nd_flags_off);
 
 			if (flags & LOOKUP_IN_ROOT)
 				use_base = true;
@@ -641,16 +706,17 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 	st.overflow = false;
 
 	if (use_base) {
-		unsigned int dentry_off = READ_ONCE(fgp_zwc_nd_dentry_off);
 		struct dentry *base = (struct dentry *)
-			fgp_zwc_read_ptr(nd, dentry_off);
+			fgp_zwc_read_ptr(nd, layout.nd_dentry_off);
 
 		if (fgp_zwc_ptr_ok(base)) {
 			struct fgp_hide_base hb;
 			unsigned int count;
 			int k;
 
-			count = fgp_hide_collect_base(base, &hb);
+			count = fgp_hide_collect_base(base,
+						      layout.dentry_parent_off,
+						      &hb);
 			for (k = (int)count - 1; k >= 0; k--) {
 				const char *raw = hb.lens[k] ?
 					hb.bytes + hb.offs[k] : NULL;
@@ -668,6 +734,7 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 static bool fgp_zwc_should_block(const char *name, void *nd)
 {
 	struct fgp_zwc_parse st;
+	struct fgp_zwc_layout layout = { 0 };
 	unsigned int len;
 	bool suspicious = false;
 	bool ended = false;
@@ -736,21 +803,18 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 	st.overflow = false;
 	st.blocked = false;
 
-	if (READ_ONCE(fgp_zwc_layout_ready) && nd && fgp_zwc_ptr_ok(nd)) {
-		unsigned int flags_off = READ_ONCE(fgp_zwc_nd_flags_off);
-
+	if (fgp_zwc_layout_snapshot(&layout) && nd && fgp_zwc_ptr_ok(nd)) {
 		use_base = name[0] != '/';
 		if (!use_base) {
-			unsigned int flags = fgp_zwc_read_u32(nd, flags_off);
+			unsigned int flags =
+				fgp_zwc_read_u32(nd, layout.nd_flags_off);
 
 			if (flags & LOOKUP_IN_ROOT)
 				use_base = true;
 		}
 		if (use_base) {
-			unsigned int dentry_off =
-				READ_ONCE(fgp_zwc_nd_dentry_off);
 			struct dentry *base = (struct dentry *)
-				fgp_zwc_read_ptr(nd, dentry_off);
+				fgp_zwc_read_ptr(nd, layout.nd_dentry_off);
 
 			if (fgp_zwc_ptr_ok(base)) {
 				unsigned char rev[FGP_ZWC_MAX_BASE];
@@ -758,7 +822,9 @@ static bool fgp_zwc_should_block(const char *name, void *nd)
 				unsigned int count;
 				int k;
 
-				count = fgp_zwc_collect_base(base, rev,
+				count = fgp_zwc_collect_base(base,
+							     layout.dentry_parent_off,
+							     rev,
 							     FGP_ZWC_MAX_BASE,
 							     &base_overflow);
 				if (base_overflow)
