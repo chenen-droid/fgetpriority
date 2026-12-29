@@ -751,13 +751,13 @@ fn run_loop(
     let mut layout_retry = backend
         .layout
         .map(|(layout, push)| LayoutRetry::new(layout, push));
+    purge_control_files(paths);
+    let _pid_guard = PidGuard::create(&paths.pid())?;
     // Send the layout before the first policy/name sync so the kernel never
     // runs with guessed natural offsets on a kernel that has real BTF.
     if let Some(layout) = layout_retry.as_mut() {
         layout.flush(Instant::now());
     }
-    purge_control_files(paths);
-    let _pid_guard = PidGuard::create(&paths.pid())?;
     let mut guard = Guard::default();
     let mut paused = paths.is_paused();
     let mut paused_cleared = !paused;

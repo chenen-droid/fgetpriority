@@ -99,9 +99,10 @@ struct fgp_zwc_nameidata_prefix {
  * They are packed into one 64-bit word so a reader takes a consistent snapshot
  * even when userspace replaces a tentative natural preset with the real BTF
  * layout: bits 0..10 nd_dentry_off, 11..21 nd_flags_off, 22..31 d_parent_off,
- * bit 63 valid.
+ * bit 62 natural preset marker, bit 63 valid.
  */
 #define FGP_ZWC_LAYOUT_VALID	(1ULL << 63)
+#define FGP_ZWC_LAYOUT_NATURAL	(1ULL << 62)
 #define FGP_ZWC_LAYOUT_D_MASK	0x7ffULL
 #define FGP_ZWC_LAYOUT_F_MASK	0x7ffULL
 #define FGP_ZWC_LAYOUT_P_MASK	0x3ffULL
@@ -113,7 +114,6 @@ struct fgp_zwc_layout {
 };
 
 static u64 fgp_zwc_layout_word;
-static bool fgp_zwc_layout_natural;
 
 static inline bool fgp_zwc_layout_snapshot(struct fgp_zwc_layout *layout)
 {
@@ -185,38 +185,59 @@ unsigned int fgp_zwc_state(void)
 	       (base_ready ? FGP_ZWC_LAYOUT_READY : 0u);
 }
 
-static int fgp_zwc_install_layout(const struct fgp_layout *layout,
-				  bool natural)
+static u64 fgp_zwc_layout_pack(const struct fgp_layout *layout)
 {
-	u64 word, old;
-
-	word = ((u64)layout->nameidata_dentry_off & FGP_ZWC_LAYOUT_D_MASK) |
+	return ((u64)layout->nameidata_dentry_off & FGP_ZWC_LAYOUT_D_MASK) |
 	       (((u64)layout->nameidata_flags_off & FGP_ZWC_LAYOUT_F_MASK) << 11) |
 	       (((u64)layout->dentry_parent_off & FGP_ZWC_LAYOUT_P_MASK) << 22) |
 	       FGP_ZWC_LAYOUT_VALID;
-	old = READ_ONCE(fgp_zwc_layout_word);
-	if (old & FGP_ZWC_LAYOUT_VALID) {
-		if (old == word) {
-			if (!natural)
-				WRITE_ONCE(fgp_zwc_layout_natural, false);
+}
+
+static int fgp_zwc_install_layout(const struct fgp_layout *layout,
+				  bool natural)
+{
+	u64 base = fgp_zwc_layout_pack(layout);
+	u64 want = base | (natural ? FGP_ZWC_LAYOUT_NATURAL : 0);
+	u64 old = READ_ONCE(fgp_zwc_layout_word);
+
+	for (;;) {
+		if (old & FGP_ZWC_LAYOUT_VALID) {
+			if ((old & ~FGP_ZWC_LAYOUT_NATURAL) == base) {
+				/*
+				 * Same offsets.  A real BTF confirmation retires
+				 * the tentative natural marker so later conflicting
+				 * layouts are rejected.
+				 */
+				if (!natural && (old & FGP_ZWC_LAYOUT_NATURAL)) {
+					if (cmpxchg(&fgp_zwc_layout_word, old,
+						    base) == old)
+						return 0;
+					old = READ_ONCE(fgp_zwc_layout_word);
+					continue;
+				}
+				return 0;
+			}
+			/*
+			 * The natural preset is only a guess from the module build
+			 * configuration.  The BTF layout describes the running
+			 * kernel and is authoritative, so it may replace a natural
+			 * preset.  Conflicting BTF layouts are rejected, and the
+			 * natural preset never overrides BTF.
+			 */
+			if (natural || !(old & FGP_ZWC_LAYOUT_NATURAL))
+				return -EBUSY;
+		}
+		if (cmpxchg(&fgp_zwc_layout_word, old, want) == old) {
+			if (old & FGP_ZWC_LAYOUT_VALID)
+				pr_info("zwc: BTF layout replaces natural preset\n");
+			pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u)\n",
+				layout->nameidata_dentry_off,
+				layout->nameidata_flags_off,
+				layout->dentry_parent_off);
 			return 0;
 		}
-		/*
-		 * The natural preset is only a guess from the module build
-		 * configuration.  The BTF layout describes the running kernel
-		 * and is authoritative, so it may replace a natural preset.
-		 * Conflicting BTF layouts are rejected.
-		 */
-		if (natural || !READ_ONCE(fgp_zwc_layout_natural))
-			return -EBUSY;
+		old = READ_ONCE(fgp_zwc_layout_word);
 	}
-
-	WRITE_ONCE(fgp_zwc_layout_natural, natural);
-	WRITE_ONCE(fgp_zwc_layout_word, word);
-	pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u%s)\n",
-		layout->nameidata_dentry_off, layout->nameidata_flags_off,
-		layout->dentry_parent_off, natural ? ", natural" : "");
-	return 0;
 }
 
 int fgp_zwc_set_layout(const struct fgp_layout *layout)
@@ -243,14 +264,19 @@ int fgp_zwc_set_layout(const struct fgp_layout *layout)
  * running kernel with a different config (RANDSTRUCT, LOCKDEP, PREEMPT_RT)
  * cannot get wrong offsets baked in before userspace reports the real ones.
  */
+#if !FGP_ZWC_RANDSTRUCT
 static bool fgp_zwc_runtime_has_btf(void)
 {
 	return kallsyms_lookup_name("__start_BTF") != 0 ||
 	       kallsyms_lookup_name("btf_vmlinux") != 0;
 }
+#endif
 
 static void fgp_zwc_use_natural_layout(void)
 {
+#if FGP_ZWC_RANDSTRUCT
+	pr_info("zwc: randstruct build; waiting for BTF layout\n");
+#else
 	const struct fgp_layout layout = {
 		.version = FGP_LAYOUT_VERSION,
 		.nameidata_dentry_off = FGP_ZWC_NATURAL_ND_DENTRY_OFF,
@@ -259,20 +285,16 @@ static void fgp_zwc_use_natural_layout(void)
 	};
 	int ret;
 
-#if FGP_ZWC_RANDSTRUCT
-	pr_warn("zwc: randstruct build; waiting for BTF layout\n");
-	return;
-#else
 	if (fgp_zwc_runtime_has_btf()) {
 		pr_info("zwc: vmlinux BTF present; waiting for userspace layout\n");
 		return;
 	}
-#endif
 	ret = fgp_zwc_install_layout(&layout, true);
 	if (ret)
 		pr_warn("zwc: natural layout fallback failed: %d\n", ret);
 	else
 		pr_info("zwc: natural layout ready (randstruct disabled)\n");
+#endif
 }
 
 static inline bool fgp_zwc_appid_untrusted(int appid)
