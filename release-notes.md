@@ -1,3 +1,17 @@
+## v0.0.18
+
+### 中文更新日志
+
+- 隐藏已按 HMA-OSS 规则隐藏的应用的私有数据目录路径：调用方查询 `/data/data/<pkg>` 或 `/data/user/0/<pkg>` 时直接返回 `ENOENT`，与之前对 `Android/{data,obb,media}/<pkg>` 的处理保持一致，堵住原生 `/data/data` stat 探测。
+
+这项检查只对配置了隐藏规则的调用方生效，且只在路径前缀匹配时多做一次内存查表，不新增定时器、锁或内存分配。
+
+### English Changelog
+
+- Hide private app data directory paths for packages hidden by HMA-OSS rules: caller lookups of `/data/data/<pkg>` or `/data/user/0/<pkg>` now return `ENOENT`, matching the existing handling of `Android/{data,obb,media}/<pkg>` and closing the native `/data/data` stat probe.
+
+The check only runs for callers that have hiding rules, and only adds one in-memory table lookup when the path prefix matches; no timers, locks, or allocations are added.
+
 ## v0.0.17
 
 ### 中文更新日志
