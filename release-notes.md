@@ -1,3 +1,13 @@
+## v0.0.19
+
+### 中文更新日志
+
+- 修复零宽路径防护的一个漏口：零宽/非 ASCII 字符出现在 `Android/data` 之前的路径组件里（例如 `/storage/emulated/<零宽>0/Android/data` 的目录枚举）之前不会被拦截，检测应用可以借此列出 `Android/data` 下的包名。现在这种路径也会返回 `ENOENT`；包名之后的普通非 ASCII 文件名（比如中文文件名）不受影响。
+
+### English Changelog
+
+- Fixed a zero-width guard gap: suspicious bytes placed before the `Android/data` component (for example listing `/storage/emulated/<ZWSP>0/Android/data`) were not blocked, letting detector apps enumerate package names under `Android/data`. Such paths now return `ENOENT`; ordinary non-ASCII file names after the package component (such as Chinese file names) keep working.
+
 ## v0.0.18
 
 ### 中文更新日志
