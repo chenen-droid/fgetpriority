@@ -554,7 +554,14 @@ static bool fgp_zwc_seq_blocked(const struct fgp_zwc_parse *st)
 			continue;
 
 		last = (i + 2 < st->n) ? i + 2 : i + 1;
-		for (j = i; j <= last; j++) {
+		/*
+		 * A suspicious byte anywhere up to the Android/{data,obb,media}
+		 * directory can bypass the storage lookup, for example a
+		 * zero-width character inserted into "emulated/0" before
+		 * listing Android/data.  Components after the package name
+		 * stay allowed so ordinary non-ASCII file names keep working.
+		 */
+		for (j = 0; j <= last; j++) {
 			if (st->comps[j] & FGP_ZWC_SUSPICIOUS)
 				return true;
 		}

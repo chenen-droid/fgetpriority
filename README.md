@@ -17,7 +17,8 @@ forked with HMA-OSS rule synchronization.
   `/data/data` `stat` package-existence checks.
 - Kernel-side zero-width character (Default_Ignorable code point) path guard:
   untrusted app lookups containing non-ASCII or zero-width characters in the
-  `Android/{data,obb,media}/<pkg>` components return `ENOENT` instead of
+  `Android/{data,obb,media}/<pkg>` components, or in a path prefix leading to
+  the `Android/{data,obb,media}` directory, return `ENOENT` instead of
   exposing package-directory existence through FUSE/casefold differences.
 - The zero-width guard hooks `link_path_walk` with raw branch patching and
   falls back to a kprobe only when raw patching is unavailable. It adds no
