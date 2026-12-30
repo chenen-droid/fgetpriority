@@ -11,9 +11,10 @@ forked with HMA-OSS rule synchronization.
 
 - Hide cross-app `getpriority` / `setpriority` / `ioprio_*` results according
   to HMA-OSS rules, synced from the daemon over generic netlink.
-- Hide ordinary `Android/{data,obb,media}/<pkg>` path lookups with `ENOENT`
-  when the caller has an HMA-OSS rule hiding that package, closing the FUSE
-  `stat` package-existence check.
+- Hide ordinary `Android/{data,obb,media}/<pkg>`, `/data/data/<pkg>` and
+  `/data/user/0/<pkg>` path lookups with `ENOENT` when the caller has an
+  HMA-OSS rule hiding that package, closing the FUSE `stat` and native
+  `/data/data` `stat` package-existence checks.
 - Kernel-side zero-width character (Default_Ignorable code point) path guard:
   untrusted app lookups containing non-ASCII or zero-width characters in the
   `Android/{data,obb,media}/<pkg>` components return `ENOENT` instead of
