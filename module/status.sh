@@ -238,23 +238,23 @@ fgp_load_error_key() {
 	[ -f "$MODDIR/.fgp-load-error" ] || return 1
 	_fgp_err_txt=$(cat "$MODDIR/.fgp-load-error" 2>/dev/null)
 	case "$_fgp_err_txt" in
-		*"Key was rejected"*|*EKEYREJECTED*|*"unsigned module"*|*"Loading of unsigned"*|*"os error 129"*)
+		*"Key was rejected"*|*EKEYREJECTED*|*"Required key not available"*|*"PKCS#7 signature not signed"*|*"unsigned module"*|*"Loading of unsigned"*|*"os error 126)"*|*"os error 129)"*)
 			printf '%s\n' signature ;;
-		*"File exists"*|*EEXIST*|*"os error 17"*|*"visible in lsmod"*|*"old same-name module"*)
+		*"File exists"*|*EEXIST*|*"os error 17)"*|*"visible in lsmod"*|*"old same-name module"*)
 			if fgp_old_fget_found; then
 				printf '%s\n' old_fget
 			else
 				printf '%s\n' old_next
 			fi ;;
-		*"Device or resource busy"*|*EBUSY*|*"os error 16"*)
+		*"Device or resource busy"*|*EBUSY*|*"os error 16)"*)
 			if fgp_tosya_found; then
 				printf '%s\n' tosya
 			else
 				printf '%s\n' busy
 			fi ;;
-		*"Exec format error"*|*"Invalid module format"*|*"version magic"*|*"Unknown symbol"*|*"no symbol version"*|*"disagrees about version"*|*"os error 8"*|*"os error 22"*)
+		*"Exec format error"*|*"Invalid module format"*|*"version magic"*|*"Unknown symbol"*|*"no symbol version"*|*"disagrees about version"*|*"os error 8)"*|*"os error 22)"*)
 			printf '%s\n' abi_mismatch ;;
-		*"Operation not permitted"*|*"Permission denied"*|*"os error 1"*|*"os error 13"*)
+		*"Operation not permitted"*|*"Permission denied"*|*"os error 1)"*|*"os error 13)"*)
 			printf '%s\n' permission ;;
 		*)
 			printf '%s\n' load_failed ;;
