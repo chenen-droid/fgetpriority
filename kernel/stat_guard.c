@@ -80,9 +80,9 @@ static u64 fgp_stat_scale_u64(u64 value, u64 visible, u64 entries)
 {
 	if (!entries || !value)
 		return value;
-	if (value > (~0ULL) / entries)
+	if (value > (~0ULL - entries / 2) / entries)
 		return value;
-	return div_u64(value * visible, entries);
+	return div_u64(value * visible + entries / 2, entries);
 }
 
 static void fgp_stat_adjust(struct fgp_stat_target *target,
@@ -110,24 +110,17 @@ static void fgp_stat_adjust(struct fgp_stat_target *target,
 	visible = entries - hidden;
 	stat->nlink -= hidden;
 
-	/* Keep inline directories untouched; scale regular directory sizes. */
-	if (stat->size >= 4096 && !((u64)stat->size & 4095ULL)) {
-		u64 size = fgp_stat_scale_u64((u64)stat->size, visible,
-					      entries);
-
-		size &= ~4095ULL;
-		if (size < 4096)
-			size = 4096;
-		stat->size = (loff_t)size;
-	}
+	/* Scale proportionally; keep the size/entries ratio unchanged. */
+	if (stat->size > 0)
+		stat->size = (loff_t)fgp_stat_scale_u64((u64)stat->size,
+						       visible, entries);
 	if (stat->blocks > 0) {
 		u64 blocks = fgp_stat_scale_u64((u64)stat->blocks, visible,
 						entries);
 
 		if (visible && !blocks)
 			blocks = 1;
-		if (blocks)
-			stat->blocks = (blkcnt_t)blocks;
+		stat->blocks = (blkcnt_t)blocks;
 	}
 }
 
