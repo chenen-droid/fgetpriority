@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::config;
 use crate::hma;
-use crate::netlink::NameEntry;
+use crate::netlink::{NameEntry, NAME_FLAG_APP_DIR, NAME_FLAG_DATA_DIR};
 use crate::packages::{self, PackageDb};
 use crate::policy::{self, Pair};
 use std::collections::BTreeSet;
@@ -29,8 +29,16 @@ fn build_names(pairs: &[Pair], db: &PackageDb) -> Vec<NameEntry> {
         if appids.contains(&package.appid)
             && seen.insert((package.appid, package.name.as_str()))
         {
+            let mut flags = 0u16;
+            if package.has_app_dir() {
+                flags |= NAME_FLAG_APP_DIR;
+            }
+            if package.has_data_dir() {
+                flags |= NAME_FLAG_DATA_DIR;
+            }
             names.push(NameEntry {
                 appid: package.appid,
+                flags,
                 name: package.name.clone(),
             });
         }
@@ -98,9 +106,14 @@ where
             names: Vec::new(),
         });
     }
-    let db = load_packages(&rules).map_err(ResolveError::Other)?;
+    let mut db = load_packages(&rules).map_err(ResolveError::Other)?;
     let pairs = policy::build(&rules, &db)
         .map_err(|e| ResolveError::Other(format!("policy too large: {e}")))?;
+    if !pairs.is_empty() {
+        // Best effort: without code paths the kernel falls back to the
+        // system flag heuristic, so a failed query must not block the policy.
+        let _ = db.load_app_dirs();
+    }
     let names = build_names(&pairs, &db);
     Ok(Resolved {
         config_path: found.path,

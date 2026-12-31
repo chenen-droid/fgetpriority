@@ -358,6 +358,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "routine_raw.c"
 #include "routine_kp.c"
 #include "zwc.c"
+#include "stat_guard.c"
 
 static int __init fgetpriority_init(void)
 {
@@ -415,6 +416,7 @@ static int __init fgetpriority_init(void)
 	return ret;
 
 done:;
+	fgp_stat_init();
 #ifdef MODULE
 	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
@@ -434,6 +436,7 @@ done:;
 static void __exit fgetpriority_exit(void)
 {
 #ifdef MODULE
+	fgp_stat_exit();
 	int r = getpriority_hook_exit();
 	if (r)
 		pr_err("%s: hook cleanup incomplete: %d\n", __func__, r);

@@ -15,6 +15,20 @@ pub struct Package {
     pub name: String,
     pub appid: u32,
     pub system: bool,
+    /// Some(true) when codePath lives under /data/app/, from `cmd package list -f`.
+    pub app_dir: Option<bool>,
+    /// Some(true) when packages.list dataDir lives under /data/user/0 or /data/data.
+    pub data_dir: Option<bool>,
+}
+
+impl Package {
+    pub fn has_app_dir(&self) -> bool {
+        self.app_dir.unwrap_or(!self.system)
+    }
+
+    pub fn has_data_dir(&self) -> bool {
+        self.data_dir.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +71,8 @@ impl PackageDb {
             name: name.to_string(),
             appid,
             system: false,
+            app_dir: None,
+            data_dir: None,
         });
         self.index.insert(name.to_string(), i);
     }
@@ -75,8 +91,47 @@ impl PackageDb {
                 continue;
             }
             self.add(name, (uid % 100000) as u32);
+            let _debuggable = fields.next();
+            let data_dir = fields.next();
+            if let (Some(dir), Some(&i)) = (data_dir, self.index.get(name)) {
+                self.entries[i].data_dir = Some(
+                    dir.starts_with("/data/user/0/") || dir.starts_with("/data/data/"),
+                );
+            }
         }
         !self.entries.is_empty()
+    }
+
+    /// Parse `cmd package list packages -f` output:
+    /// `package:<codePath>=<package>`. Marks /data/app code paths.
+    pub fn parse_cmd_paths(&mut self, bytes: &[u8]) -> bool {
+        let mut parsed = Vec::new();
+        for raw in bytes.split(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(raw);
+            let line = line.trim_end_matches('\r').trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("package:") else {
+                return false;
+            };
+            let Some((path, name)) = rest.rsplit_once('=') else {
+                return false;
+            };
+            if path.is_empty() || name.is_empty() {
+                return false;
+            }
+            parsed.push((name.to_string(), path.starts_with("/data/app/")));
+        }
+        if parsed.is_empty() {
+            return false;
+        }
+        for (name, app_dir) in parsed {
+            if let Some(&i) = self.index.get(&name) {
+                self.entries[i].app_dir = Some(app_dir);
+            }
+        }
+        true
     }
 
     /// Parse `cmd package list packages -U` output. Returns false without
@@ -166,6 +221,13 @@ impl PackageDb {
     pub fn load_system_flags(&mut self) -> bool {
         match run_capture(&["package", "list", "packages", "-s"]) {
             Some(out) => self.parse_system_flags(&out),
+            None => false,
+        }
+    }
+
+    pub fn load_app_dirs(&mut self) -> bool {
+        match run_capture(&["package", "list", "packages", "-f"]) {
+            Some(out) => self.parse_cmd_paths(&out),
             None => false,
         }
     }

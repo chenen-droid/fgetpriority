@@ -74,15 +74,20 @@ struct fgp_state {
 
 /*
  * FGP_CMD_SET_NAMES blob: a sequence of records
- *   struct fgp_name_rec { u32 appid; u16 name_len; u16 reserved; char name[]; }
- * used to map an isolated process's package name back to its owner appId.
+ *   struct fgp_name_rec { u32 appid; u16 name_len; u16 flags; char name[]; }
+ * used to map an isolated process's package name back to its owner appId and
+ * to classify hidden package targets for the parent-directory metadata guard.
  * A zero-length blob clears the table.
  */
 struct fgp_name_rec {
 	unsigned int appid;
 	unsigned short name_len;
-	unsigned short reserved;
+	unsigned short flags;
 };
+
+/* fgp_name_rec.flags: package owns a directory under /data/app or /data/user/0 */
+#define FGP_NAME_FLAG_APP_DIR	(1u << 0)
+#define FGP_NAME_FLAG_DATA_DIR	(1u << 1)
 
 /*
  * FGP_CMD_SET_LAYOUT payload: byte offsets of the private struct fields the

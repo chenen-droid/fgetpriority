@@ -36,6 +36,7 @@ struct fgp_name_entry {
 	unsigned int appid;
 	unsigned short off;
 	unsigned short len;
+	unsigned short flags;
 };
 
 struct fgp_names {
@@ -44,8 +45,26 @@ struct fgp_names {
 	struct fgp_name_entry entries[];
 };
 
+/*
+ * Per-caller hidden package counts derived from the active policy pairs and
+ * the name table flags.  stat_guard.c subtracts these from the metadata of
+ * the /data/app and /data/user/0 parent directories so a ruled caller sees
+ * values as if its hidden packages had no directories there.
+ */
+struct fgp_caller_stat {
+	unsigned int caller;
+	unsigned int app_hidden;
+	unsigned int data_hidden;
+};
+
+struct fgp_stats {
+	unsigned int count;
+	struct fgp_caller_stat recs[];
+};
+
 static struct fgp_policy __rcu *fgp_active_policy;
 static struct fgp_names __rcu *fgp_active_names;
+static struct fgp_stats __rcu *fgp_active_stats;
 /*
  * Lock-free superset of appIds that currently have at least one rule.
  * Publishers OR new bits before RCU-publishing the policy and only narrow the
@@ -129,6 +148,107 @@ static bool fgp_policy_should_hide(unsigned int caller, unsigned int target)
 	}
 	rcu_read_unlock();
 	return found != 0;
+}
+
+static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
+					   struct fgp_names *names)
+{
+	struct fgp_stats *stats;
+	unsigned int i, j, callers = 0, idx = 0;
+
+	if (!policy || !policy->count)
+		return NULL;
+	for (i = 0; i < policy->count; i++) {
+		if (!i || policy->pairs[i].caller != policy->pairs[i - 1].caller)
+			callers++;
+	}
+	if (!callers)
+		return NULL;
+	stats = kvzalloc(sizeof(*stats) + callers * sizeof(stats->recs[0]),
+			 GFP_KERNEL);
+	if (!stats)
+		return NULL;
+	stats->count = callers;
+	for (i = 0; i < policy->count; i++) {
+		unsigned int caller = policy->pairs[i].caller;
+		unsigned int target = policy->pairs[i].target;
+		struct fgp_caller_stat *rec;
+
+		if (!i || caller != policy->pairs[i - 1].caller) {
+			rec = &stats->recs[idx++];
+			rec->caller = caller;
+		} else {
+			rec = &stats->recs[idx - 1];
+		}
+		if (!names)
+			continue;
+		for (j = 0; j < names->count; j++) {
+			const struct fgp_name_entry *ent = &names->entries[j];
+
+			if (ent->appid != target)
+				continue;
+			if (ent->flags & FGP_NAME_FLAG_APP_DIR)
+				rec->app_hidden++;
+			if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
+				rec->data_hidden++;
+		}
+	}
+	/* Compact away callers that would hide nothing. */
+	{
+		unsigned int out = 0;
+
+		for (i = 0; i < stats->count; i++) {
+			if (stats->recs[i].app_hidden ||
+			    stats->recs[i].data_hidden)
+				stats->recs[out++] = stats->recs[i];
+		}
+		stats->count = out;
+	}
+	if (!stats->count) {
+		kvfree(stats);
+		return NULL;
+	}
+	return stats;
+}
+
+static void fgp_stats_swap_locked(struct fgp_policy *policy,
+				  struct fgp_names *names,
+				  struct fgp_stats **old_out)
+{
+	struct fgp_stats *new_stats = fgp_stats_compute(policy, names);
+
+	*old_out = rcu_access_pointer(fgp_active_stats);
+	rcu_assign_pointer(fgp_active_stats, new_stats);
+}
+
+static bool fgp_policy_caller_stats(unsigned int caller,
+				    unsigned int *app_hidden,
+				    unsigned int *data_hidden)
+{
+	struct fgp_stats *stats;
+	unsigned int lo = 0, hi = 0;
+	bool found = false;
+
+	rcu_read_lock();
+	stats = rcu_dereference(fgp_active_stats);
+	if (stats) {
+		hi = stats->count;
+		while (lo < hi) {
+			unsigned int mid = lo + (hi - lo) / 2;
+
+			if (stats->recs[mid].caller < caller)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo < stats->count && stats->recs[lo].caller == caller) {
+			*app_hidden = stats->recs[lo].app_hidden;
+			*data_hidden = stats->recs[lo].data_hidden;
+			found = true;
+		}
+	}
+	rcu_read_unlock();
+	return found;
 }
 
 static unsigned int fgp_policy_appid_by_name(const char *name,
@@ -295,6 +415,8 @@ out:
 static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct fgp_policy *old, *new_policy = NULL;
+	struct fgp_names *names;
+	struct fgp_stats *old_stats;
 	unsigned int i, w, applied_count = 0;
 
 	if (fgp_genl_version_ok(info))
@@ -355,11 +477,14 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 	old = rcu_access_pointer(fgp_active_policy);
 	rcu_assign_pointer(fgp_active_policy, new_policy);
 	fgp_generation++;
+	names = rcu_dereference_protected(fgp_active_names, 1);
+	fgp_stats_swap_locked(new_policy, names, &old_stats);
 
 	/* Keep the union visible until old-policy readers have drained. */
-	if (old) {
+	if (old || old_stats) {
 		synchronize_rcu();
 		kvfree(old);
+		kvfree(old_stats);
 	}
 	for (w = 0; w < FGP_CALLER_BITMAP_WORDS; w++)
 		WRITE_ONCE(fgp_uid_callers[w],
@@ -429,6 +554,8 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 	const void *blob;
 	struct fgp_names *new_names = NULL;
 	struct fgp_names *old;
+	struct fgp_policy *policy;
+	struct fgp_stats *old_stats;
 	unsigned int len, off = 0, count = 0, strings_len = 0, i = 0;
 	char *strings;
 	size_t bytes;
@@ -479,6 +606,9 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 			new_names->entries[i].appid = rec.appid;
 			new_names->entries[i].off = strings_len;
 			new_names->entries[i].len = rec.name_len;
+			new_names->entries[i].flags =
+				rec.flags &
+				(FGP_NAME_FLAG_APP_DIR | FGP_NAME_FLAG_DATA_DIR);
 			off += rec.name_len;
 			strings_len += rec.name_len;
 			i++;
@@ -488,11 +618,14 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&fgp_policy_lock);
 	old = rcu_access_pointer(fgp_active_names);
 	rcu_assign_pointer(fgp_active_names, new_names);
+	policy = rcu_dereference_protected(fgp_active_policy, 1);
+	fgp_stats_swap_locked(policy, new_names, &old_stats);
 	mutex_unlock(&fgp_policy_lock);
 
-	if (old) {
+	if (old || old_stats) {
 		synchronize_rcu();
 		kvfree(old);
+		kvfree(old_stats);
 	}
 	return 0;
 }
@@ -548,6 +681,7 @@ static void fgp_policy_exit(void)
 {
 	struct fgp_policy *old;
 	struct fgp_names *old_names;
+	struct fgp_stats *old_stats;
 	unsigned int w;
 
 	genl_unregister_family(&fgp_genl_family);
@@ -557,6 +691,8 @@ static void fgp_policy_exit(void)
 	RCU_INIT_POINTER(fgp_active_policy, NULL);
 	old_names = rcu_access_pointer(fgp_active_names);
 	RCU_INIT_POINTER(fgp_active_names, NULL);
+	old_stats = rcu_access_pointer(fgp_active_stats);
+	RCU_INIT_POINTER(fgp_active_stats, NULL);
 	vfree(fgp_staging);
 	fgp_staging = NULL;
 	fgp_staging_total = 0;
@@ -564,10 +700,11 @@ static void fgp_policy_exit(void)
 	fgp_staging_active = false;
 	mutex_unlock(&fgp_policy_lock);
 
-	if (old || old_names) {
+	if (old || old_names || old_stats) {
 		synchronize_rcu();
 		kvfree(old);
 		kvfree(old_names);
+		kvfree(old_stats);
 	}
 	for (w = 0; w < FGP_CALLER_BITMAP_WORDS; w++)
 		WRITE_ONCE(fgp_uid_callers[w], 0);

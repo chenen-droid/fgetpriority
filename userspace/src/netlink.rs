@@ -85,8 +85,12 @@ pub struct PolicyState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameEntry {
     pub appid: u32,
+    pub flags: u16,
     pub name: String,
 }
+
+pub const NAME_FLAG_APP_DIR: u16 = 1 << 0;
+pub const NAME_FLAG_DATA_DIR: u16 = 1 << 1;
 
 const NLMSG_HDRLEN: usize = 16;
 const GENL_HDRLEN: usize = 4;
@@ -336,7 +340,7 @@ fn encode_names(names: &[NameEntry]) -> Result<Vec<u8>, std::io::Error> {
         }
         out.extend_from_slice(&entry.appid.to_ne_bytes());
         out.extend_from_slice(&(len as u16).to_ne_bytes());
-        out.extend_from_slice(&0u16.to_ne_bytes());
+        out.extend_from_slice(&entry.flags.to_ne_bytes());
         out.extend_from_slice(entry.name.as_bytes());
     }
     Ok(out)
@@ -855,22 +859,27 @@ mod tests {
         let names = [
             NameEntry {
                 appid: 10372,
+                flags: NAME_FLAG_APP_DIR,
                 name: "com.scdetector.app".to_string(),
             },
             NameEntry {
                 appid: 10001,
+                flags: NAME_FLAG_APP_DIR | NAME_FLAG_DATA_DIR,
                 name: "a.b".to_string(),
             },
         ];
         let buf = encode_names(&names).unwrap();
         assert_eq!(get_u32(&buf, 0), 10372);
         assert_eq!(get_u16(&buf, 4) as usize, "com.scdetector.app".len());
-        assert_eq!(get_u16(&buf, 6), 0);
+        assert_eq!(get_u16(&buf, 6), NAME_FLAG_APP_DIR);
         assert_eq!(&buf[8..8 + 18], b"com.scdetector.app");
         let off = 8 + 18;
         assert_eq!(get_u32(&buf, off), 10001);
         assert_eq!(get_u16(&buf, off + 4) as usize, 3);
-        assert_eq!(get_u16(&buf, off + 6), 0);
+        assert_eq!(
+            get_u16(&buf, off + 6),
+            NAME_FLAG_APP_DIR | NAME_FLAG_DATA_DIR
+        );
         assert_eq!(&buf[off + 8..off + 11], b"a.b");
         assert_eq!(buf.len(), off + 11);
     }
