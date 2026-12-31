@@ -1,13 +1,11 @@
-## v0.0.21
+## v0.0.22
 
-- 更新模块后如果没完整重启，内核里跑的还是旧版模块，以前看不出来。现在内核模块会带上自己的版本号，模块卡片和“执行”页面能直接看出内核模块是不是旧版、和安装包版本对不对得上，对不上会提示完整重启（软重启不会换内核模块）。
-- 加载失败不再只显示一句“内核模块加载失败”或“无法查询内核状态”，而是直接说明原因，比如：内核开了模块签名校验、装过原版 fgetpriority 有残留、内核里已有旧版模块、Tosya 冲突、内核模块文件和安装包对不上、内核不匹配、权限不够、fgp-sync 缺失等，并给出对应处理建议。
-- 安装时记录选中了哪个内核模块和它的校验值，开机加载前先核对；“执行”页面能看到最近一次加载失败的原始报错。
-- 还是只在开机加载和手动点“执行”时做检查，没有新增常驻、轮询或额外的后台写入，耗电没有变化。更新后请完整重启一次。
+- 修了 HMAL 检测报“系统存在未知异常 (不代表已解锁) <-02 080>”的问题。有些应用会共用同一个应用 ID（比如两个包名属于同一个 uid），之前统计隐藏应用数量时按包名各算了一次，导致 `/data/app` 目录的链接数被多扣，检测器算出来的应用数量对不上。
+- 现在同一个应用 ID 不管有几个包名，对同一个调用方只算一次，目录元数据不会再被多减。
+- 隐藏规则、检测逻辑和其他功能都没变，也没有新增常驻、轮询或额外的后台写入，耗电没有变化。更新后请完整重启一次（不要用软重启，不然还在跑旧的内核模块）。
 
 English:
 
-- The kernel module now reports its own version, so after an update the module card and Action screen can tell whether the running kernel module is old or does not match the installed package, and remind you to do a full reboot (a soft reboot does not replace a loaded kernel module).
-- Load failures now explain the actual reason instead of a generic error: kernel module signature enforcement, leftover original fgetpriority, an old module still loaded, Tosya conflict, corrupt or mismatched ko file, kernel mismatch, missing permission, missing fgp-sync, and more, with matching advice.
-- The installer records the selected ko and its checksum, and boot verifies it first; Action shows the last load error details.
-- Checks still only run at boot and when Action is opened; no new background services, polling, or extra writes, so battery usage is unchanged. Do a full reboot after updating.
+- Fixed HMAL reporting "系统存在未知异常 (不代表已解锁) <-02 080>" (unknown system anomaly). When two package names share one app ID, the hidden-package count used to add each name separately and over-subtract the `/data/app` link count, so the detector's numbers did not line up.
+- Each hidden target app ID is now counted once per caller, so the directory metadata is no longer over-subtracted.
+- Hiding rules, detection logic and other behavior are unchanged. No new background services, polling or extra writes, so battery usage is unchanged. Do a full reboot after updating (a soft reboot does not replace a loaded kernel module).
