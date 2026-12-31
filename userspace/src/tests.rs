@@ -455,6 +455,7 @@ fn package_database_parses_all_sources() {
 shared_user 1000\n\
 com.example.one 10123 0 /data/user/0/com.example.one default:targetSdkVersion=33\n\
 com.example.two 12345678 0 /data/user/0/com.example.two\n\
+com.example.work 10010 0 /data/user/10/com.example.work\n\
 com.example.zero 0 0\n\
 badline\n\
 com.example.neg -5 0\n\
@@ -463,9 +464,24 @@ com.example.one 10456 0\n";
     assert_eq!(db.find("com.example.one").unwrap().appid, 10123);
     assert_eq!(db.find("com.example.two").unwrap().appid, 45678);
     assert_eq!(db.find("com.example.zero").unwrap().appid, 0);
+    assert!(db.find("com.example.one").unwrap().has_data_dir());
+    assert!(!db.find("com.example.work").unwrap().has_data_dir());
+    assert!(db.find("com.example.zero").unwrap().has_data_dir());
     assert!(db.find("badline").is_none());
     assert!(db.find("shared_user").is_none());
     assert!(db.find("# comment line").is_none());
+
+    assert!(db.parse_cmd_paths(
+        b"package:/data/app/~~abc==/com.example.one-def==/base.apk=com.example.one\n\
+package:/system/priv-app/Foo/Foo.apk=com.example.two\n"
+    ));
+    assert_eq!(db.find("com.example.one").unwrap().app_dir, Some(true));
+    assert_eq!(db.find("com.example.two").unwrap().app_dir, Some(false));
+    assert_eq!(db.find("com.example.zero").unwrap().app_dir, None);
+    assert!(!db.parse_cmd_paths(b"package:/data/app/x\n"));
+    assert!(!db.parse_cmd_paths(b""));
+    // Failed path queries keep earlier flags untouched.
+    assert_eq!(db.find("com.example.one").unwrap().app_dir, Some(true));
 
     let mut cmd = PackageDb::new();
     assert!(cmd.parse_cmd_uids(b"package:com.cmd.a uid:10200\r\npackage:com.cmd.b uid:10300\n"));
