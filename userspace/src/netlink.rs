@@ -23,7 +23,8 @@ const FGP_CMD_COMMIT: u8 = 3;
 const FGP_CMD_GET_STATE: u8 = 4;
 const FGP_CMD_SET_NAMES: u8 = 5;
 const FGP_CMD_SET_LAYOUT: u8 = 6;
-const STATE_LEN: usize = 16;
+const STATE_LEN_LEGACY: usize = 16;
+const STATE_LEN: usize = 24;
 const ZWC_LAYOUT_READY: u32 = 1;
 const ZWC_MODE_SHIFT: u32 = 1;
 const ZWC_MODE_OFF: u32 = 1;
@@ -80,6 +81,11 @@ pub struct PolicyState {
     pub generation: u64,
     pub count: u32,
     pub zwc: ZwcState,
+    /// module.prop versionCode baked into the running kernel module; 0 means
+    /// the kernel is too old to report it (or was built without module.prop).
+    pub version_code: u32,
+    /// FGP_STATE_VERSION reported by the kernel; 0 for legacy 16-byte replies.
+    pub state_version: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,15 +286,28 @@ fn parse_state_reply(reply: &[u8], family: u16, seq: u32) -> Result<Option<Polic
                     break;
                 }
                 let attr_type = get_u16(rem, attr + 2) & NLA_TYPE_MASK;
-                if attr_type == FGP_ATTR_STATE && attr_len >= NLA_HDRLEN + STATE_LEN {
-                    let data = &rem[attr + NLA_HDRLEN..attr + NLA_HDRLEN + STATE_LEN];
+                if attr_type == FGP_ATTR_STATE && attr_len >= NLA_HDRLEN + STATE_LEN_LEGACY {
+                    let data = &rem[attr + NLA_HDRLEN..attr + NLA_HDRLEN + STATE_LEN_LEGACY];
                     let generation = u64::from_ne_bytes(data[0..8].try_into().unwrap());
                     let count = u32::from_ne_bytes(data[8..12].try_into().unwrap());
                     let reserved = u32::from_ne_bytes(data[12..16].try_into().unwrap());
+                    let (version_code, state_version) =
+                        if attr_len >= NLA_HDRLEN + STATE_LEN {
+                            let ext = &rem[attr + NLA_HDRLEN + STATE_LEN_LEGACY
+                                ..attr + NLA_HDRLEN + STATE_LEN];
+                            (
+                                u32::from_ne_bytes(ext[0..4].try_into().unwrap()),
+                                u32::from_ne_bytes(ext[4..8].try_into().unwrap()),
+                            )
+                        } else {
+                            (0, 0)
+                        };
                     return Ok(Some(PolicyState {
                         generation,
                         count,
                         zwc: ZwcState::from_reserved(reserved),
+                        version_code,
+                        state_version,
                     }));
                 }
                 let step = align4(attr_len);
@@ -940,6 +959,8 @@ mod tests {
                     mode: ZwcMode::Raw,
                     layout_ready: true,
                 },
+                version_code: 0,
+                state_version: 0,
             }))
         );
         reply[36..40].copy_from_slice(&0u32.to_ne_bytes());
@@ -949,6 +970,8 @@ mod tests {
                 generation: 9,
                 count: 187,
                 zwc: ZwcState::default(),
+                version_code: 0,
+                state_version: 0,
             }))
         );
         reply[36..40].copy_from_slice(&((ZWC_MODE_KPROBE << ZWC_MODE_SHIFT) as u32).to_ne_bytes());
@@ -961,6 +984,33 @@ mod tests {
                     mode: ZwcMode::Kprobe,
                     layout_ready: false,
                 },
+                version_code: 0,
+                state_version: 0,
+            }))
+        );
+        // Extended 24-byte reply carries version_code/state_version.
+        let mut ext = vec![0u8; 48];
+        put_header(&mut ext, 48, 0x42, 0, 9);
+        ext[16] = FGP_CMD_GET_STATE;
+        ext[17] = GENL_VERSION;
+        put_u16(&mut ext, 20, 28);
+        put_u16(&mut ext, 22, FGP_ATTR_STATE);
+        ext[24..32].copy_from_slice(&11u64.to_ne_bytes());
+        ext[32..36].copy_from_slice(&190u32.to_ne_bytes());
+        ext[36..40].copy_from_slice(&5u32.to_ne_bytes());
+        ext[40..44].copy_from_slice(&20u32.to_ne_bytes());
+        ext[44..48].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(
+            parse_state_reply(&ext, 0x42, 9),
+            Ok(Some(PolicyState {
+                generation: 11,
+                count: 190,
+                zwc: ZwcState {
+                    mode: ZwcMode::Raw,
+                    layout_ready: true,
+                },
+                version_code: 20,
+                state_version: 2,
             }))
         );
         assert_eq!(parse_state_reply(&reply, 0x42, 8), Ok(None));

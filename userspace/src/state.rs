@@ -19,6 +19,21 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// versionCode of the installed module package, used to compare against the
+/// version baked into the running kernel module. 0 means unknown/unreadable.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+pub fn module_version_code(paths: &Paths) -> u32 {
+    let Ok(prop) = fs::read_to_string(paths.module_dir().join("module.prop")) else {
+        return 0;
+    };
+    prop.lines().find_map(|line| {
+        line.trim_end_matches('\r')
+            .strip_prefix("versionCode=")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+    })
+    .unwrap_or(0)
+}
+
 #[derive(Clone, Debug)]
 pub struct Paths {
     dir: PathBuf,

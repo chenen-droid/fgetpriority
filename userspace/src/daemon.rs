@@ -747,6 +747,7 @@ fn run_loop(
 ) -> io::Result<()> {
     let apply = backend.apply;
     let query = backend.query;
+    let module_version = state::module_version_code(paths);
     let mut names = NameTable::default();
     let mut layout_retry = backend
         .layout
@@ -1058,7 +1059,12 @@ fn run_loop(
                     }
                 }
             }
-            display.update(Card::snapshot(&status, paused_cleared, observed));
+            display.update(Card::snapshot_with_version(
+                &status,
+                paused_cleared,
+                observed,
+                module_version,
+            ));
             let now = Instant::now();
             run_retries(&mut names, layout_retry.as_mut(), &backend, now);
             let wake_at = retry_deadline(&names, layout_retry.as_ref())
@@ -1302,7 +1308,12 @@ fn run_loop(
             }
         }
 
-        display.update(Card::snapshot(&status, true, observed));
+        display.update(Card::snapshot_with_version(
+            &status,
+            true,
+            observed,
+            module_version,
+        ));
         let now = Instant::now();
         run_retries(&mut names, layout_retry.as_mut(), &backend, now);
         let wake_at = retry_deadline(&names, layout_retry.as_ref())

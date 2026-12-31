@@ -19,14 +19,31 @@ enum Sync {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelMark {
+    Unverified,
+    Good,
+    Legacy,
+    Mismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Card {
-    verified: bool,
+    kernel: KernelMark,
     sync: Sync,
     zwc: ZwcState,
 }
 
 impl Card {
     pub fn snapshot(status: &Status, paused_cleared: bool, observed: Option<PolicyState>) -> Self {
+        Self::snapshot_with_version(status, paused_cleared, observed, 0)
+    }
+
+    pub fn snapshot_with_version(
+        status: &Status,
+        paused_cleared: bool,
+        observed: Option<PolicyState>,
+        expected_version: u32,
+    ) -> Self {
         let expected = if status.paused { 0 } else { status.pairs };
         let sync = if status.paused && !paused_cleared {
             Sync::ClearFailed
@@ -48,8 +65,20 @@ impl Card {
                 pairs: status.pairs,
             }
         };
+        let kernel = match observed {
+            None => KernelMark::Unverified,
+            Some(state) => {
+                if state.state_version < 2 || state.version_code == 0 {
+                    KernelMark::Legacy
+                } else if expected_version != 0 && state.version_code != expected_version {
+                    KernelMark::Mismatch
+                } else {
+                    KernelMark::Good
+                }
+            }
+        };
         Self {
-            verified: observed.is_some(),
+            kernel,
             sync,
             zwc: observed.map(|state| state.zwc).unwrap_or_default(),
         }
@@ -57,9 +86,22 @@ impl Card {
 
     pub fn stopped() -> Self {
         Self {
-            verified: false,
+            kernel: KernelMark::Unverified,
             sync: Sync::Stopped,
             zwc: ZwcState::default(),
+        }
+    }
+
+    fn kernel_label(self, zh: bool) -> &'static str {
+        match self.kernel {
+            KernelMark::Good if zh => "✅内核",
+            KernelMark::Good => "✅Kernel",
+            KernelMark::Legacy if zh => "⚠️内核旧版",
+            KernelMark::Legacy => "⚠️Kernel old",
+            KernelMark::Mismatch if zh => "⚠️内核版本不符",
+            KernelMark::Mismatch => "⚠️Kernel version mismatch",
+            KernelMark::Unverified if zh => "⚠️内核",
+            KernelMark::Unverified => "⚠️Kernel",
         }
     }
 
@@ -74,7 +116,6 @@ impl Card {
     }
 
     fn render(self, zh: bool, multiline: bool) -> String {
-        let kernel = if self.verified { "✅" } else { "⚠️" };
         let zwc = self.zwc_badge(zh);
         let (icon, cn, en) = match self.sync {
             Sync::Ready { apps, pairs } => {
@@ -82,10 +123,10 @@ impl Card {
                 // must stay on a single physical line.
                 let sep = if multiline { "\n" } else { " | " };
                 return if zh {
-                    let mut summary = if self.verified {
-                        "✅内核 · ✅同步".to_string()
-                    } else {
+                    let mut summary = if self.kernel == KernelMark::Unverified {
                         "⚠️内核未核验 · ✅已提交".to_string()
+                    } else {
+                        format!("{} · ✅同步", self.kernel_label(zh))
                     };
                     if let Some(badge) = zwc {
                         summary.push_str(" · ");
@@ -93,10 +134,10 @@ impl Card {
                     }
                     format!("[{summary}] HMA-OSS{sep}{apps} 个应用 · {pairs} 对规则")
                 } else {
-                    let mut summary = if self.verified {
-                        "✅Kernel · ✅Sync".to_string()
-                    } else {
+                    let mut summary = if self.kernel == KernelMark::Unverified {
                         "⚠️Unverified · ✅Submitted".to_string()
+                    } else {
+                        format!("{} · ✅Sync", self.kernel_label(zh))
                     };
                     if let Some(badge) = zwc {
                         summary.push_str(" · ");
@@ -125,9 +166,9 @@ impl Card {
             Sync::Stopped => ("❌", "同步服务已停止", "Sync service stopped"),
         };
         let summary = if zh {
-            format!("{kernel}内核 · {icon}同步")
+            format!("{} · {icon}同步", self.kernel_label(zh))
         } else {
-            format!("{kernel}Kernel · {icon}Sync")
+            format!("{} · {icon}Sync", self.kernel_label(zh))
         };
         let summary = match zwc {
             Some(badge) => format!("{summary} · {badge}"),
@@ -256,6 +297,8 @@ mod tests {
             generation: 7,
             count,
             zwc: Default::default(),
+            version_code: 20,
+            state_version: 2,
         })
     }
 
@@ -365,6 +408,8 @@ mod tests {
                 generation: 7,
                 count: 187,
                 zwc: ZwcState { mode, layout_ready },
+                version_code: 20,
+                state_version: 2,
             })
         };
         let raw = Card::snapshot(&status, true, state(ZwcMode::Raw, true));
@@ -402,6 +447,52 @@ mod tests {
     }
 
     #[test]
+    fn card_warns_about_legacy_or_mismatched_kernel_versions() {
+        let status = active();
+        let good = Card::snapshot_with_version(&status, true, observed(187), 20);
+        assert_eq!(
+            good.render(true, false),
+            "[✅内核 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        let legacy = PolicyState {
+            generation: 7,
+            count: 187,
+            zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
+        };
+        let card = Card::snapshot_with_version(&status, true, Some(legacy), 20);
+        assert_eq!(
+            card.render(true, false),
+            "[⚠️内核旧版 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        assert_eq!(
+            card.render(false, false),
+            "[⚠️Kernel old · ✅Sync] HMA-OSS | 6 apps · 187 pairs"
+        );
+        let mismatched = PolicyState {
+            version_code: 19,
+            state_version: 2,
+            ..legacy
+        };
+        let card = Card::snapshot_with_version(&status, true, Some(mismatched), 20);
+        assert_eq!(
+            card.render(true, false),
+            "[⚠️内核版本不符 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        assert_eq!(
+            card.render(false, false),
+            "[⚠️Kernel version mismatch · ✅Sync] HMA-OSS | 6 apps · 187 pairs"
+        );
+        // An unreadable module.prop (expected 0) cannot judge a known version.
+        let card = Card::snapshot_with_version(&status, true, Some(mismatched), 0);
+        assert_eq!(
+            card.render(true, false),
+            "[✅内核 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+    }
+
+    #[test]
     fn unchanged_cards_never_publish_and_failed_writes_back_off() {
         let mut cache = Cache::default();
         let mut status = active();
@@ -413,6 +504,8 @@ mod tests {
                 generation,
                 count: 187,
                 zwc: Default::default(),
+                version_code: 20,
+                state_version: 2,
             };
             let card = Card::snapshot(&status, true, Some(state));
             cache.update(card, || panic!("idle update"));

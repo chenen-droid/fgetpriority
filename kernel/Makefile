@@ -3,6 +3,12 @@
 obj-$(CONFIG_FGETPRIORITY) += fgetpriority.o
 fgetpriority-y := main.o
 
+# Bake the module versionCode into the ko so userspace can tell which kernel
+# module is actually loaded (an old ko left loaded across an update otherwise
+# looks identical).  Custom builds without module.prop fall back to 0/unknown.
+FGP_VERSION_CODE := $(shell sed -n 's/^versionCode=//p' "$(dir $(abspath $(lastword $(MAKEFILE_LIST))))../module/module.prop" 2>/dev/null | head -n1 | tr -d '\r ')
+ccflags-y += -DFGP_MODULE_VERSION_CODE=$(if $(FGP_VERSION_CODE),$(FGP_VERSION_CODE),0)
+
 # CFLAGS_main.o += -Weverything
 # CFLAGS_main.o += $(call cc-option, -Wno-unsafe-buffer-usage)
 

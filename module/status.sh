@@ -167,6 +167,183 @@ fgp_start_display() {
 	fgp_publish "$_fgp_start"
 }
 
+# ---- boot/load diagnostics (only run from service.sh and Action) ----
+
+fgp_boot_id() {
+	cat /proc/sys/kernel/random/boot_id 2>/dev/null
+}
+
+fgp_info_get() {
+	_fgp_info_key=$1
+	[ -f "$MODDIR/.fgp-ko-info" ] || return 1
+	sed -n "s/^${_fgp_info_key}=//p" "$MODDIR/.fgp-ko-info" 2>/dev/null | head -n 1 | tr -d '\r'
+}
+
+# 0 = present and matching .fgp-ko-info, 1 = missing, 2 = checksum mismatch
+fgp_ko_check() {
+	[ -f "$MODDIR/ko/fgetpriority.ko" ] || return 1
+	_fgp_ko_want=$(fgp_info_get sha256)
+	if [ -n "$_fgp_ko_want" ] && command -v sha256sum >/dev/null 2>&1; then
+		_fgp_ko_got=$(sha256sum "$MODDIR/ko/fgetpriority.ko" 2>/dev/null | awk '{print $1}')
+		[ "$_fgp_ko_got" = "$_fgp_ko_want" ] || return 2
+	fi
+	return 0
+}
+
+fgp_old_fget_found() {
+	[ -d /data/adb/modules/fgetpriority ] && return 0
+	[ -d /data/adb/modules_update/fgetpriority ] && return 0
+	for _fgp_base in /data/adb/modules /data/adb/modules_update; do
+		[ -d "$_fgp_base" ] || continue
+		for _fgp_d in "$_fgp_base"/*; do
+			[ -d "$_fgp_d" ] || continue
+			[ -f "$_fgp_d/module.prop" ] || continue
+			_fgp_id=$(sed -n 's/^id=//p' "$_fgp_d/module.prop" 2>/dev/null | tr -d '\r' | head -n 1)
+			[ "$_fgp_id" = fgetpriority ] && return 0
+		done
+	done
+	# Our module hides itself from /proc/modules; a visible entry is the old one.
+	grep -q '^fgetpriority ' /proc/modules 2>/dev/null && return 0
+	return 1
+}
+
+fgp_tosya_found() {
+	for _fgp_d in /data/adb/modules/tosya* /data/adb/modules_update/tosya* /data/adb/tosya*; do
+		[ -e "$_fgp_d" ] && return 0
+	done
+	grep -qi 'tosya' /proc/modules 2>/dev/null && return 0
+	return 1
+}
+
+fgp_load_error_current() {
+	[ -f "$MODDIR/.fgp-load-error" ] || return 1
+	_fgp_err_boot=$(sed -n 's/^boot_id=//p' "$MODDIR/.fgp-load-error" 2>/dev/null | head -n 1 | tr -d '\r')
+	[ -n "$_fgp_err_boot" ] && [ "$_fgp_err_boot" = "$(fgp_boot_id)" ]
+}
+
+fgp_load_error_key() {
+	[ -f "$MODDIR/.fgp-load-error" ] || return 1
+	_fgp_err_txt=$(cat "$MODDIR/.fgp-load-error" 2>/dev/null)
+	case "$_fgp_err_txt" in
+		*"Key was rejected"*|*EKEYREJECTED*|*"unsigned module"*|*"Loading of unsigned"*|*"os error 129"*)
+			printf '%s\n' signature ;;
+		*"File exists"*|*EEXIST*|*"os error 17"*)
+			if fgp_old_fget_found; then
+				printf '%s\n' old_fget
+			else
+				printf '%s\n' old_next
+			fi ;;
+		*"Device or resource busy"*|*EBUSY*|*"os error 16"*)
+			if fgp_tosya_found; then
+				printf '%s\n' tosya
+			else
+				printf '%s\n' busy
+			fi ;;
+		*"Exec format error"*|*"Invalid module format"*|*"version magic"*|*"Unknown symbol"*|*"no symbol version"*|*"disagrees about version"*|*"os error 8"*|*"os error 22"*)
+			printf '%s\n' abi_mismatch ;;
+		*"Operation not permitted"*|*"Permission denied"*|*"os error 1"*|*"os error 13"*)
+			printf '%s\n' permission ;;
+		*)
+			printf '%s\n' load_failed ;;
+	esac
+}
+
+fgp_write_load_error() {
+	_fgp_stage=$1
+	_fgp_rc=$2
+	_fgp_msg=$3
+	{
+		printf 'boot_id=%s\n' "$(fgp_boot_id)"
+		printf 'stage=%s\nrc=%s\nat=%s\n' "$_fgp_stage" "$_fgp_rc" "$(date +%s 2>/dev/null)"
+		printf '%s\n' '--- error ---'
+		printf '%s\n' "$_fgp_msg"
+	} > "$MODDIR/.fgp-load-error" 2>/dev/null
+}
+
+fgp_clear_load_error() {
+	rm -f "$MODDIR/.fgp-load-error" 2>/dev/null
+}
+
+fgp_boot_marker_matches() {
+	[ -f "$MODDIR/.loaded_boot" ] || return 1
+	[ "$(tr -d '\r' < "$MODDIR/.loaded_boot" 2>/dev/null)" = "$(fgp_boot_id)" ]
+}
+
+fgp_diag_card() {
+	_fgp_dkey=$1
+	case "$_fgp_dkey" in
+		disabled) _zh='模块已禁用或待删除'; _en='Module disabled or marked for removal' ;;
+		no_ko) _zh='缺少匹配的内核模块'; _en='No matching kernel module' ;;
+		ko_mismatch) _zh='内核模块文件不完整或校验失败，请重新安装'; _en='Kernel module missing or checksum mismatch; reinstall' ;;
+		signature) _zh='内核拒绝未签名模块（模块签名校验开启）'; _en='Kernel rejected unsigned module (signature enforcement)' ;;
+		old_fget) _zh='检测到原版 fgetpriority 残留，卸载并完整重启'; _en='Old fgetpriority found; uninstall and full reboot' ;;
+		old_next) _zh='内核里已有旧版模块，需要完整重启'; _en='Old kernel module still loaded; full reboot required' ;;
+		tosya) _zh='检测到 Tosya 冲突，卸载后完整重启'; _en='Tosya conflict; uninstall it and full reboot' ;;
+		busy) _zh='内核模块被占用，加载失败'; _en='Kernel module busy; load failed' ;;
+		abi_mismatch) _zh='内核模块与当前内核不匹配（装错包或需重新编译）'; _en='Kernel module does not match this kernel' ;;
+		permission) _zh='没有加载内核模块的权限'; _en='No permission to load kernel module' ;;
+		load_failed) _zh='内核模块加载失败（点执行查看详情）'; _en='Kernel module failed to load (see Action)' ;;
+		sync_missing) _zh='fgp-sync 缺失或无法执行'; _en='fgp-sync missing or not executable' ;;
+		sync_failed) _zh='内核正常，同步服务启动失败（点执行查看详情）'; _en='Kernel ok, sync service failed to start (see Action)' ;;
+		not_run) _zh='模块脚本本次开机未运行（临时 root / late-load 常见）'; _en='Module scripts not run this boot (temp root/late-load)' ;;
+		kernel_old) _zh='内核模块为旧版，需要完整重启'; _en='Kernel module is old; full reboot required' ;;
+		kernel_mismatch) _zh='内核模块版本与模块不一致，需要完整重启'; _en='Kernel module version mismatch; full reboot required' ;;
+		ok) _zh='未发现异常'; _en='No problems found' ;;
+		*) _zh='内核模块加载失败'; _en='Kernel module failed to load' ;;
+	esac
+	if [ "$FGP_LANG" = zh ]; then printf '%s\n' "$_zh"; else printf '%s\n' "$_en"; fi
+}
+
+fgp_diag_advice() {
+	case "$1" in
+		disabled)
+			fgp_text '模块目录里有 disable 或 remove 标记，删掉后重启。' 'Remove disable/remove from the module directory and reboot.' ;;
+		no_ko|ko_mismatch)
+			fgp_text '重新下载并刷入完整的模块 zip，确认安装时选中了当前内核 KMI 对应的 ko。' 'Reinstall the full module zip and make sure the ko for this kernel KMI was selected.' ;;
+		signature)
+			fgp_text '内核开启了模块签名强制校验（CONFIG_MODULE_SIG_FORCE），未签名的第三方 ko 会被拒绝。' 'The kernel enforces module signature verification (CONFIG_MODULE_SIG_FORCE); unsigned third-party modules are rejected.'
+			fgp_text '这不是模块文件的问题；需要支持加载未签名模块的 root/内核（KernelSU/APatch 内核补丁、关闭 sig_enforce），当前临时 root 环境加载不了。' 'This is not a module file problem. Use a root/kernel that allows unsigned modules (KernelSU/APatch kernel patched, sig_enforce cleared); this temporary-root environment cannot load it.' ;;
+		old_fget)
+			fgp_text '卸载原版 fgetpriority（id=fgetpriority），确认 /data/adb/modules/fgetpriority 已删除，然后完整重启。' 'Uninstall the original fgetpriority (id=fgetpriority), remove /data/adb/modules/fgetpriority, then do a full reboot.' ;;
+		old_next)
+			fgp_text '内核里还加载着旧版 fgetpriority，完整重启（不要软重启）后才会换成当前 ko。' 'An old fgetpriority module is still loaded in the kernel; do a full reboot (not a soft reboot) to load the current ko.' ;;
+		tosya)
+			fgp_text '先卸载 Tosya 及其内核模块，完整重启后再用 fgetpriority。' 'Uninstall Tosya and its kernel module, do a full reboot, then install fgetpriority.' ;;
+		busy)
+			fgp_text '内核模块被占用；完整重启后重试，仍有同名模块时先清理残留。' 'The kernel module name is busy; do a full reboot and retry, cleaning up leftovers if needed.' ;;
+		abi_mismatch)
+			fgp_text 'ko 与当前内核不匹配（KMI/vermagic/符号不一致）；确认装的是对应当前内核的包，或按 docs/build.md 重新编译。' 'The ko does not match this kernel (KMI/vermagic/symbols). Install the package for this kernel or rebuild per docs/build.md.' ;;
+		permission)
+			fgp_text '加载内核模块需要完整的 root 权限；临时 root/late-load 需要允许加载内核模块。' 'Loading a kernel module needs full root; a temporary root/late-load environment must allow kernel module loading.' ;;
+		sync_missing)
+			fgp_text '模块里的 bin/fgp-sync 缺失或没有执行权限，重新刷入完整 zip。' 'bin/fgp-sync is missing or not executable; reinstall the full zip.' ;;
+		sync_failed|load_failed)
+			fgp_text '看上面的报错日志；也可以在 root shell 里手动执行 sh /data/adb/modules/fgetpriority-next/service.sh 再试一次。' 'Check the error log above; you can also run sh /data/adb/modules/fgetpriority-next/service.sh from a root shell and retry.' ;;
+		not_run)
+			fgp_text '常见于临时 root/late-load：模块脚本本次开机还没执行。拿到 root 后执行 sh /data/adb/modules/fgetpriority-next/service.sh，或重新触发 late-load 的模块脚本。' 'Common with temporary root/late-load: module scripts have not run this boot. After getting root, run sh /data/adb/modules/fgetpriority-next/service.sh or re-trigger late-load module scripts.' ;;
+		kernel_old|kernel_mismatch)
+			fgp_text '完整重启一次即可加载磁盘上的新 ko；软重启不会更换内核模块。' 'Do a full reboot to load the new ko from disk; a soft reboot does not replace a loaded kernel module.' ;;
+	esac
+}
+
+fgp_publish_kernel_error() {
+	_fgp_perr_reason=$(fgp_diag_card "$1")
+	if [ "$FGP_LANG" = zh ]; then
+		fgp_publish "[❌内核 · ⏸️同步] $_fgp_perr_reason"
+	else
+		fgp_publish "[❌Kernel · ⏸️Sync] $_fgp_perr_reason"
+	fi
+}
+
+fgp_publish_sync_error() {
+	_fgp_perr_reason=$(fgp_diag_card "$1")
+	if [ "$FGP_LANG" = zh ]; then
+		fgp_publish "[⚠️内核 · ❌同步] $_fgp_perr_reason"
+	else
+		fgp_publish "[⚠️Kernel · ❌Sync] $_fgp_perr_reason"
+	fi
+}
+
 # The daemon only invokes this helper on the legacy file backend.
 case "$0" in
 	*/status.sh)

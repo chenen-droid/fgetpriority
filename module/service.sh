@@ -3,6 +3,7 @@ PATH=/data/adb/ksu/bin:$PATH
 MODDIR=${0%/*}
 KO="$MODDIR/ko/fgetpriority.ko"
 SYNC="$MODDIR/bin/fgp-sync"
+SYNCLOG="$MODDIR/.fgp-sync.log"
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 MARKER="$MODDIR/.loaded_boot"
 
@@ -23,7 +24,15 @@ fi
 fgp_start_display || echo "fgetpriority: cannot publish startup status" >&2
 
 LOADED=0
-if lsmod | grep -q fgetpriority; then
+if lsmod | grep -q '^fgetpriority '; then
+	# Our module hides itself from lsmod; a visible entry is another
+	# fgetpriority (usually the original module) that occupies the name.
+	if ! fgp_kernel_alive; then
+		fgp_write_load_error "lsmod" "exists" "kernel module 'fgetpriority' is already loaded (visible in lsmod) but the fgp netlink family is unavailable"
+		fgp_publish_kernel_error old_fget
+		echo "fgetpriority: old same-name module is loaded; remove it and reboot" >&2
+		exit 1
+	fi
 	LOADED=1
 elif [ -n "$BOOT_ID" ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$BOOT_ID" ]; then
 	# The module removes itself from the kernel module list after init, so
@@ -36,10 +45,21 @@ if [ "$LOADED" = 1 ]; then
 	# Never unload a live module: patched syscalls may still branch into
 	# module code while it is being freed. A module update takes effect
 	# after the next reboot.
+	if fgp_kernel_alive; then
+		fgp_clear_load_error
+	fi
 	echo "fgetpriority already loaded; reboot to load the updated module" >&2
 else
 	if [ ! -f "$KO" ]; then
-		fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 缺少匹配的内核模块' '[❌Kernel · ⏸️Sync] No matching kernel module')"
+		fgp_write_load_error "ko" "missing" "missing $KO"
+		fgp_publish_kernel_error no_ko
+		exit 1
+	fi
+	fgp_ko_check
+	_fgp_ko_rc=$?
+	if [ "$_fgp_ko_rc" -ne 0 ]; then
+		fgp_write_load_error "ko" "$_fgp_ko_rc" "ko checksum does not match .fgp-ko-info: $KO"
+		fgp_publish_kernel_error ko_mismatch
 		exit 1
 	fi
 	kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
@@ -47,32 +67,61 @@ else
 	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms | awk {'print "0x"$1'})
 	echo $kptr_set > /proc/sys/kernel/kptr_restrict
 
-	if ! insmod "$KO" kallsyms_lookup_name_fn="$addr" ; then
-		if ! ksud insmod "$KO" kallsyms_lookup_name_fn="$addr"; then
+	ins_out=$(insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+	ins_rc=$?
+	ks_out=
+	ks_rc=0
+	if [ "$ins_rc" -ne 0 ]; then
+		if command -v ksud >/dev/null 2>&1; then
+			ks_out=$(ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+			ks_rc=$?
+		else
+			ks_out="ksud not found"
+			ks_rc=127
+		fi
+		if [ "$ks_rc" -ne 0 ]; then
+			fgp_write_load_error "load" "$ks_rc" "insmod rc=$ins_rc: $ins_out
+ksud insmod rc=$ks_rc: $ks_out"
 			# The module hides itself from lsmod, and updating the module
 			# directory removes $MARKER, so another load in the same boot
 			# fails with EEXIST. Probe the live netlink family before
 			# reporting a load failure.
 			if fgp_kernel_alive; then
-				echo "fgetpriority already loaded; reboot to load the updated module" >&2
+				fgp_clear_load_error
 			else
-				fgp_publish "$(fgp_text '[❌内核 · ⏸️同步] 内核模块加载失败' '[❌Kernel · ⏸️Sync] Kernel module failed to load')"
+				_fgp_key=$(fgp_load_error_key)
+				[ -n "$_fgp_key" ] || _fgp_key=load_failed
+				fgp_publish_kernel_error "$_fgp_key"
+				echo "fgetpriority: kernel module load failed: $ins_out" >&2
 				exit 1
 			fi
 		fi
 	fi
+	if ! fgp_kernel_alive; then
+		fgp_write_load_error "load" "$ins_rc" "insmod rc=$ins_rc: $ins_out
+ksud insmod rc=$ks_rc: $ks_out
+kernel netlink state unavailable after load"
+		fgp_publish_kernel_error load_failed
+		exit 1
+	fi
+	fgp_clear_load_error
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
 fi
 
 if [ ! -x "$SYNC" ]; then
-	fgp_publish "$(fgp_text '[⚠️内核 · ❌同步] fgp-sync 缺失或无法执行' '[⚠️Kernel · ❌Sync] Missing or non-executable fgp-sync')"
+	fgp_write_load_error "sync" "missing" "missing or non-executable $SYNC"
+	fgp_publish_sync_error sync_missing
 	exit 1
 fi
-"$SYNC" --daemon >/dev/null 2>&1 &
+: > "$SYNCLOG" 2>/dev/null
+"$SYNC" --daemon >>"$SYNCLOG" 2>&1 &
 sync_pid=$!
 # Catch early exec/linker failures without a resident supervisor.
 sleep 1
 if ! kill -0 "$sync_pid" 2>/dev/null && ! wait "$sync_pid"; then
-	fgp_publish "$(fgp_text '[⚠️内核 · ❌同步] 同步服务启动失败' '[⚠️Kernel · ❌Sync] Failed to start sync service')"
+	_fgp_log=$(tail -n 20 "$SYNCLOG" 2>/dev/null)
+	[ -n "$_fgp_log" ] || _fgp_log="fgp-sync exited immediately"
+	fgp_write_load_error "daemon" "1" "$_fgp_log"
+	fgp_publish_sync_error sync_failed
 	exit 1
 fi

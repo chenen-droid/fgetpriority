@@ -61,11 +61,12 @@ SRC=""
 [ -n "$KMI" ] && [ -f "$MODPATH/ko/${KMI}_arm64_fgetpriority.ko" ] && SRC="$MODPATH/ko/${KMI}_arm64_fgetpriority.ko"
 
 if [ -n "$SRC" ]; then
+  _fgp_src_name="$(basename "$SRC")"
   cp -f "$SRC" "$MODPATH/ko/fgetpriority.ko"
   for f in "$MODPATH"/ko/*_arm64_fgetpriority.ko; do
     [ -e "$f" ] && rm -f "$f"
   done
-  ui_print "- $(uname -r) -> $(basename "$SRC")"
+  ui_print "- $(uname -r) -> $_fgp_src_name"
 else
   # Nothing here can load: the kernel refuses another KMI's vermagic, and the structures this
   # module reads differ between them. Keep the closest build for anyone who wants to try it.
@@ -81,6 +82,22 @@ else
   ui_print "! To try the closest build anyway, unsupported and at your own risk:"
   ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
 fi
+
+# Record what was installed so service.sh/Action can verify the ko later and
+# report the exact failure reason instead of a generic "load failed".
+_fgp_prop_ver="$(sed -n 's/^version=//p' "$MODPATH/module.prop" 2>/dev/null | head -n1 | tr -d '\r')"
+_fgp_prop_code="$(sed -n 's/^versionCode=//p' "$MODPATH/module.prop" 2>/dev/null | head -n1 | tr -d '\r')"
+_fgp_ko_sha=""
+if [ -f "$MODPATH/ko/fgetpriority.ko" ] && command -v sha256sum >/dev/null 2>&1; then
+  _fgp_ko_sha="$(sha256sum "$MODPATH/ko/fgetpriority.ko" 2>/dev/null | awk '{print $1}')"
+fi
+{
+  printf 'version=%s\n' "$_fgp_prop_ver"
+  printf 'versionCode=%s\n' "$_fgp_prop_code"
+  printf 'kmi=%s\n' "${KMI:-unknown}"
+  printf 'source=%s\n' "${_fgp_src_name:-}"
+  printf 'sha256=%s\n' "$_fgp_ko_sha"
+} > "$MODPATH/.fgp-ko-info"
 
 if [ -f "$MODPATH/status.sh" ]; then
   . "$MODPATH/status.sh"

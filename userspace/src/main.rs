@@ -256,6 +256,11 @@ fn brief_status(paths: &Paths, kernel: Option<netlink::PolicyState>) -> String {
             u8::from(state.zwc.layout_ready)
         )
         .unwrap();
+        if state.version_code > 0 {
+            writeln!(out, "kernel_version={}", state.version_code).unwrap();
+        } else {
+            out.push_str("kernel_version=unknown\n");
+        }
     }
     let Some(last) = state::Status::read(paths) else {
         out.push_str("last_action=none\n");
@@ -348,6 +353,11 @@ fn print_status(paths: &Paths) {
                     "missing"
                 }
             );
+            if state.version_code > 0 {
+                println!("kernel_version: {}", state.version_code);
+            } else {
+                println!("kernel_version: unknown (legacy module)");
+            }
         }
         Err(e) => println!("kernel_state: unavailable ({e})"),
     }

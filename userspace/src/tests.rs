@@ -1187,9 +1187,11 @@ fn brief_status_keeps_live_observations_and_last_record_separate() {
                 mode: netlink::ZwcMode::Raw,
                 layout_ready: true,
             },
+            version_code: 0,
+            state_version: 0,
         }),
     );
-    assert!(out.contains("paused=1\nkernel_available=1\nkernel_generation=7\nkernel_pairs=0\nzwc_mode=raw\nzwc_layout=1\n"));
+    assert!(out.contains("paused=1\nkernel_available=1\nkernel_generation=7\nkernel_pairs=0\nzwc_mode=raw\nzwc_layout=1\nkernel_version=unknown\n"));
     assert!(
         out.contains("last_action=applied\nlast_update_unix=1234\nlast_apps=4\nlast_pairs=99\n")
     );
@@ -1833,6 +1835,8 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1870,6 +1874,8 @@ mod device {
                 generation: 1,
                 count: 0,
                 zwc: Default::default(),
+                version_code: 0,
+                state_version: 0,
             }
         );
         // Multiple periods pass without a rewrite while state is unchanged.
@@ -1880,6 +1886,8 @@ mod device {
                 generation: 1,
                 count: 0,
                 zwc: Default::default(),
+                version_code: 0,
+                state_version: 0,
             }
         );
         // Simulate an external commit: generation and count both change.
@@ -1887,6 +1895,8 @@ mod device {
             generation: 2,
             count: 5,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         };
         let repaired = rx
             .recv_timeout(Duration::from_secs(3))
@@ -1898,6 +1908,8 @@ mod device {
                 generation: 3,
                 count: 0,
                 zwc: Default::default(),
+                version_code: 0,
+                state_version: 0,
             }
         );
 
@@ -1917,6 +1929,8 @@ mod device {
             generation: current.generation + 1,
             count: 3,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         };
         let paused_repair = rx
             .recv_timeout(Duration::from_secs(3))
@@ -2022,6 +2036,8 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         }));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2096,6 +2112,8 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         }));
         let queries = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();
@@ -2166,6 +2184,8 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            version_code: 0,
+            state_version: 0,
         }));
         let fail_next = Arc::new(Flag::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<Vec<Pair>>();

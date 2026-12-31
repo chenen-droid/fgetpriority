@@ -50,12 +50,25 @@ struct fgp_chunk_hdr {
 	unsigned int len;
 };
 
-/* Reply payload for FGP_CMD_GET_STATE; generation increments on every commit. */
+/*
+ * Reply payload for FGP_CMD_GET_STATE; generation increments on every commit.
+ * Newer kernels append version_code/state_version; older userspace only reads
+ * the first 16 bytes, and newer userspace treats a 16-byte reply as a legacy
+ * kernel module that cannot report its version.
+ */
+#define FGP_STATE_VERSION	2u
+
 struct fgp_state {
 	unsigned long long generation;
 	unsigned int count;
 	unsigned int reserved;
+	unsigned int version_code;  /* module.prop versionCode at build time; 0 unknown */
+	unsigned int state_version; /* FGP_STATE_VERSION */
 };
+
+#ifndef FGP_MODULE_VERSION_CODE
+#define FGP_MODULE_VERSION_CODE 0u
+#endif
 
 /*
  * fgp_state.reserved flags for the zero-width path guard.  Older kernels
