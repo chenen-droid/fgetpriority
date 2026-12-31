@@ -1,11 +1,13 @@
-## v0.0.19
+## v0.0.20
 
-- 隐藏应用的目录藏得更全了：除了原来的 `/data/data`、`/data/user/0`、`Android/data` 等位置，现在 `/data/user_de/<用户>/<包名>`、`/data/misc/profiles/cur/<用户>/<包名>`、`/data/misc/profiles/ref/<包名>` 也会按 HMA-OSS 规则当成不存在；双开/多用户（比如 `user/10`）的 `/data/user/<用户>/<包名>` 也一并覆盖。
-- 修了 `/data/app` 和 `/data/user/0` 两个目录“露馅”的问题：有些检测器会查这两个目录的链接数、大小、块数，算出设备里一共有多少应用，再和它能看到的应用列表对比，多出来的就是被隐藏的。现在配了隐藏规则的应用去查这两个目录，拿到的数值会像被隐藏的应用根本不存在一样减掉。实测 HMAL 检测从“存在隐藏应用列表行为”变成了“未发现隐藏应用列表行为”。
-- 只对配了隐藏规则的应用生效，没规则的应用、可见应用和系统进程都不受影响；没有新增后台常驻，平时基本不额外耗电。更新后需要重启一次。
+- 修了 v0.0.19 里目录大小算歪的问题。之前给 `/data/app`、`/data/user/0` 调小目录大小时，会先四舍五入再按 4096 取整、最少给 4096，目录本来就小的机型（比如 `/data/app` 只有 8192 字节）会被压得比例对不上，检测器可能直接报“未知异常”或者看出不对劲。
+- 现在改成老老实实按比例算：隐藏了几个应用，目录的链接数、大小、占用块数就按同样的比例缩小并四舍五入，不再卡 4096 对齐和下限，大小和条目数的比例跟没隐藏时基本一致。
+- 顺手修了一个小边界：如果把目录里的应用全隐藏了，占用的块数没清零的问题。
+- 还是只对配了隐藏规则的应用生效，平时耗电没有变化。安装后完整重启一次（不要用软重启，不然可能还在跑旧的内核模块）。
 
 English:
 
-- Hidden package directories are covered more completely: `/data/user_de/<user>/<pkg>`, `/data/misc/profiles/cur/<user>/<pkg>` and `/data/misc/profiles/ref/<pkg>` are now hidden according to HMA-OSS rules, and `/data/user/<user>/<pkg>` also works for secondary users.
-- Fixed directory metadata leaks on `/data/app` and `/data/user/0`: for callers with hiding rules, st_nlink, st_size and st_blocks are adjusted as if the hidden packages' directories did not exist, so detectors can no longer estimate the hidden app count from them. HMAL detection now reports no hidden app list behavior on the tested device.
-- Apps without hiding rules, visible packages and system processes are unaffected. No new background process and no noticeable battery impact. Reboot once after updating.
+- Fixed the directory size calculation from v0.0.19. Shrinking `/data/app` and `/data/user/0` used to round down to a multiple of 4096 with a minimum of 4096, which distorted the size/entries ratio on devices with small directories and could make detectors report an error or notice something wrong.
+- Sizes, link counts and block counts are now scaled proportionally and rounded to the nearest integer, with no page alignment or minimum 4096 clamp, so the ratio stays close to the unmodified directory.
+- Also fixed the edge case where block count was not zeroed when all entries were hidden.
+- Still only affects callers with hiding rules; no noticeable battery impact. Do a full reboot after updating (not a soft reboot, or the old kernel module may still be running).
