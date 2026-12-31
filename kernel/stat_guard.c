@@ -17,13 +17,11 @@
 #include <linux/rcupdate.h>
 #include <linux/stat.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-#include <linux/mnt_idmapping.h>
 #define FGP_GETATTR_PARAMS \
 	struct mnt_idmap *idmap, const struct path *path, \
 	struct kstat *stat, u32 request_mask, unsigned int flags
 #define FGP_GETATTR_ARGS idmap, path, stat, request_mask, flags
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-#include <linux/user_namespace.h>
 #define FGP_GETATTR_PARAMS \
 	struct user_namespace *mnt_userns, const struct path *path, \
 	struct kstat *stat, u32 request_mask, unsigned int flags
