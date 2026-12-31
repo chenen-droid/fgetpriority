@@ -176,7 +176,7 @@ if fgp_load_error_current; then
 	fgp_text '【最近一次加载错误】' '[Last load error]'
 	sed -n '/^--- error ---$/,$p' "$MODDIR/.fgp-load-error" 2>/dev/null | tail -n 20
 fi
-if [ -s "$MODDIR/.fgp-sync.log" ]; then
+if [ -s "$MODDIR/.fgp-sync.log" ] && { [ "$daemon" != 1 ] || [ "$diag" != ok ]; }; then
 	printf '\n'
 	fgp_text '【同步服务日志】' '[Sync service log]'
 	tail -n 10 "$MODDIR/.fgp-sync.log" 2>/dev/null

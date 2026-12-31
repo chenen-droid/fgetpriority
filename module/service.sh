@@ -23,6 +23,12 @@ fi
 
 fgp_start_display || echo "fgetpriority: cannot publish startup status" >&2
 
+if [ ! -x "$SYNC" ]; then
+	fgp_write_load_error "sync" "missing" "missing or non-executable $SYNC"
+	fgp_publish_sync_error sync_missing
+	exit 1
+fi
+
 LOADED=0
 if lsmod | grep -q '^fgetpriority '; then
 	# Our module hides itself from lsmod; a visible entry is another
@@ -108,11 +114,6 @@ kernel netlink state unavailable after load"
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
 fi
 
-if [ ! -x "$SYNC" ]; then
-	fgp_write_load_error "sync" "missing" "missing or non-executable $SYNC"
-	fgp_publish_sync_error sync_missing
-	exit 1
-fi
 : > "$SYNCLOG" 2>/dev/null
 "$SYNC" --daemon >>"$SYNCLOG" 2>&1 &
 sync_pid=$!
