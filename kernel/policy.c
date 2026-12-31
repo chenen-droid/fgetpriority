@@ -182,14 +182,30 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 		}
 		if (!names)
 			continue;
-		for (j = 0; j < names->count; j++) {
-			const struct fgp_name_entry *ent = &names->entries[j];
+		/*
+		 * Count each hidden target appId at most once per caller: shared
+		 * appIds can own several package names, but the parent-directory
+		 * guard must not subtract the same target twice.
+		 */
+		{
+			bool has_app = false, has_data = false;
 
-			if (ent->appid != target)
-				continue;
-			if (ent->flags & FGP_NAME_FLAG_APP_DIR)
+			for (j = 0; j < names->count; j++) {
+				const struct fgp_name_entry *ent =
+					&names->entries[j];
+
+				if (ent->appid != target)
+					continue;
+				if (ent->flags & FGP_NAME_FLAG_APP_DIR)
+					has_app = true;
+				if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
+					has_data = true;
+				if (has_app && has_data)
+					break;
+			}
+			if (has_app)
 				rec->app_hidden++;
-			if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
+			if (has_data)
 				rec->data_hidden++;
 		}
 	}
