@@ -331,7 +331,7 @@ fgp_diag_advice() {
 		sync_missing)
 			fgp_text '模块里的 bin/fgp-sync 缺失或没有执行权限，重新刷入完整 zip。' 'bin/fgp-sync is missing or not executable; reinstall the full zip.' ;;
 		sync_failed|load_failed)
-			fgp_text '看上面的报错日志；也可以在 root shell 里手动执行 sh /data/adb/modules/fgetpriority-next/service.sh 再试一次。' 'Check the error log above; you can also run sh /data/adb/modules/fgetpriority-next/service.sh from a root shell and retry.' ;;
+			fgp_text '看上面的错误信息；也可以在 root shell 里手动执行 sh /data/adb/modules/fgetpriority-next/service.sh 再试一次。' 'Check the error above; you can also run sh /data/adb/modules/fgetpriority-next/service.sh from a root shell and retry.' ;;
 		not_run)
 			fgp_text '常见于临时 root/late-load：模块脚本本次开机还没执行。拿到 root 后执行 sh /data/adb/modules/fgetpriority-next/service.sh，或重新触发 late-load 的模块脚本。' 'Common with temporary root/late-load: module scripts have not run this boot. After getting root, run sh /data/adb/modules/fgetpriority-next/service.sh or re-trigger late-load module scripts.' ;;
 		kernel_old|kernel_mismatch)

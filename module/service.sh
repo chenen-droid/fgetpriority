@@ -3,7 +3,6 @@ PATH=/data/adb/ksu/bin:$PATH
 MODDIR=${0%/*}
 KO="$MODDIR/ko/fgetpriority.ko"
 SYNC="$MODDIR/bin/fgp-sync"
-SYNCLOG="$MODDIR/.fgp-sync.log"
 BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 MARKER="$MODDIR/.loaded_boot"
 
@@ -114,15 +113,13 @@ kernel netlink state unavailable after load"
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
 fi
 
-: > "$SYNCLOG" 2>/dev/null
-"$SYNC" --daemon >>"$SYNCLOG" 2>&1 &
+rm -f "$MODDIR/.fgp-sync.log" 2>/dev/null
+"$SYNC" --daemon >/dev/null 2>&1 &
 sync_pid=$!
 # Catch early exec/linker failures without a resident supervisor.
 sleep 1
 if ! kill -0 "$sync_pid" 2>/dev/null && ! wait "$sync_pid"; then
-	_fgp_log=$(tail -n 20 "$SYNCLOG" 2>/dev/null)
-	[ -n "$_fgp_log" ] || _fgp_log="fgp-sync exited immediately"
-	fgp_write_load_error "daemon" "1" "$_fgp_log"
+	fgp_write_load_error "daemon" "1" "fgp-sync exited immediately during startup"
 	fgp_publish_sync_error sync_failed
 	exit 1
 fi
