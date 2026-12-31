@@ -27,9 +27,13 @@ case "$release" in
 esac
 printf '\n'
 
-if ! result=$("$MODDIR/bin/fgp-sync" --status-brief); then
-	fgp_text '无法读取 fgp-sync 状态' 'Cannot read fgp-sync status' >&2
-	exit 1
+status_ok=1
+result=
+if [ ! -x "$MODDIR/bin/fgp-sync" ]; then
+	status_ok=0
+elif ! result=$("$MODDIR/bin/fgp-sync" --status-brief 2>/dev/null); then
+	status_ok=0
+	result=
 fi
 
 # These fields are data, never shell statements.
@@ -58,6 +62,9 @@ EOF
 
 printf '\n'
 fgp_text '【当前状态】' '[Current status]'
+if [ "$status_ok" != 1 ]; then
+	fgp_text '⚠️ 无法读取 fgp-sync 状态' '⚠️ Cannot read fgp-sync status'
+fi
 if [ "$daemon" = 1 ]; then
 	fgp_text "✅ 同步服务运行中  PID $pid" "✅ Sync service running  PID $pid"
 else
@@ -136,6 +143,12 @@ fi
 diag=
 if [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; then
 	diag=disabled
+elif [ "$status_ok" != 1 ]; then
+	if [ ! -x "$MODDIR/bin/fgp-sync" ]; then
+		diag=sync_missing
+	else
+		diag=sync_failed
+	fi
 elif [ "$kernel" = 1 ]; then
 	if [ "$ver_key" != ok ]; then
 		diag=$ver_key

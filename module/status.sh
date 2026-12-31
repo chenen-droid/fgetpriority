@@ -208,9 +208,22 @@ fgp_old_fget_found() {
 }
 
 fgp_tosya_found() {
-	for _fgp_d in /data/adb/modules/tosya* /data/adb/modules_update/tosya* /data/adb/tosya*; do
+	for _fgp_d in /data/adb/tosya*; do
 		[ -e "$_fgp_d" ] && return 0
 	done
+	for _fgp_base in /data/adb/modules /data/adb/modules_update; do
+		[ -d "$_fgp_base" ] || continue
+		for _fgp_d in "$_fgp_base"/*; do
+			[ -d "$_fgp_d" ] || continue
+			case "${_fgp_d##*/}" in tosya|hma-uidfake) return 0 ;; esac
+			_fgp_id=$(sed -n 's/^id=//p' "$_fgp_d/module.prop" 2>/dev/null | tr -d '\r' | head -n 1)
+			[ "$_fgp_id" = tosya ] && return 0
+			for _fgp_f in "$_fgp_d/tosya.ko" "$_fgp_d/ko/tosya.ko" "$_fgp_d/bin/tosya-sync"; do
+				[ -e "$_fgp_f" ] && return 0
+			done
+		done
+	done
+	[ -e /data/adb/service.d/.tosyacleanup.sh ] && return 0
 	grep -qi 'tosya' /proc/modules 2>/dev/null && return 0
 	return 1
 }
@@ -227,7 +240,7 @@ fgp_load_error_key() {
 	case "$_fgp_err_txt" in
 		*"Key was rejected"*|*EKEYREJECTED*|*"unsigned module"*|*"Loading of unsigned"*|*"os error 129"*)
 			printf '%s\n' signature ;;
-		*"File exists"*|*EEXIST*|*"os error 17"*)
+		*"File exists"*|*EEXIST*|*"os error 17"*|*"visible in lsmod"*|*"old same-name module"*)
 			if fgp_old_fget_found; then
 				printf '%s\n' old_fget
 			else
