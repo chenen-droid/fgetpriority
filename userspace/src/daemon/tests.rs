@@ -74,6 +74,7 @@ fn resolved(name: Option<&str>) -> sync::Resolved {
         });
         result.names.push(NameEntry {
             appid: 10001,
+            flags: netlink::NAME_FLAG_APP_DIR,
             name: name.into(),
         });
     }
@@ -192,6 +193,7 @@ fn failed_names_retry_with_backoff_until_success() {
     let mut names = NameTable::default();
     names.sync(&backend, &[NameEntry {
         appid: 10001,
+        flags: netlink::NAME_FLAG_APP_DIR,
         name: "test.one".into(),
     }]);
     assert_eq!(attempts.get(), 1);
