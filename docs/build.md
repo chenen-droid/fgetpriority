@@ -330,7 +330,7 @@ dmesg | grep -i fgetpriority
 
 ## 7. 打安装包
 
-1. 从最新 Release 下载 `fgetpriority_vX.Y.Z.zip` 解压作模板（`bin/fgp-sync` 必须与 ko 同版本配套，当前版本为 v0.0.16）。
+1. 取与目标 ko 同一 commit/Release 的 `fgetpriority_vX.Y.Z.zip` 解压作模板，用其中的 `bin/` 与模块脚本（`bin/fgp-sync` 必须与 ko 配套，不要混用不同版本）。
 2. 删除 `ko/` 下其他 KMI 的 ko，放入编译好的 ko，命名匹配 `customize.sh` 的 KMI 识别（v0.0.15 `62be463` 起）：
    - `uname -r` 含 `android` 分支名：直接用 `androidXX-<ver>_arm64_fgetpriority.ko`；
    - `uname -r` 不含 `android`（vendor 内核，如 `4.19.325-...`、`5.10.233-gki-...`）：先查 `ksud boot-info current-kmi`（去掉 `-kg*` 后缀，形如 `android12-5.10` / `android13-5.15` 才采纳），再退回按 `uname -r` 主版本.次版本匹配；

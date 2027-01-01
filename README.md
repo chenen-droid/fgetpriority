@@ -7,9 +7,9 @@
 ## 它做什么
 
 - 按 HMA-OSS 规则隐藏其他应用的 `getpriority` / `setpriority` / `ioprio_*` 结果。规则由守护进程（`fgp-sync`）通过 netlink 同步进内核。
-- 如果调用方有隐藏某个包的规则，那么它查 `Android/{data,obb,media}/<pkg>`、`/data/data/<pkg>`、`/data/user/0/<pkg>` 时直接返回 `ENOENT`，让别的应用没法靠 `stat` 或列 `Android/data` 判断这个包装没装。
+- 如果调用方有隐藏某个包的规则，那么它查 `Android/{data,obb,media}/<pkg>`、`/data/data/<pkg>`、`/data/user/0/<pkg>` 时直接返回 `ENOENT`，让别的应用没法靠直接的 `stat` 或路径访问判断这个包装没装。内核拦的是直接 `stat`/路径访问；直接用 `getdents64` 系统调用列目录不在内核过滤范围，常规 `readdir`/`File.list` 的隐藏由 HMA-OSS 负责。
 - 零宽字符防护：普通 app 查路径时，只要 `Android/{data,obb,media}` 相关的路径里混了零宽或其他非 ASCII 字符（包括在路径前段插零宽再列 `Android/data`），就直接返回 `ENOENT`。
-- 路径检查和零宽防护都挂在 `link_path_walk` 上，用 raw 热补丁替换；只有热补丁打不了时才退回 kprobe。没有定时器，也没有后台唤醒，支持 Android 12–17（内核 5.10–6.18）的标准 GKI 内核。结构体偏移优先从 `/sys/kernel/btf/vmlinux` 读取；内核没开 RANDSTRUCT 但缺 BTF 时用内置的通用布局，开了 RANDSTRUCT 就必须有 BTF。
+- 路径检查和零宽防护都挂在 `link_path_walk` 上，用 raw 热补丁替换；只有热补丁打不了时才退回 kprobe。内核模块本身没有定时器，也没有后台唤醒，支持 Android 12–17（内核 5.10–6.18）的标准 GKI 内核。结构体偏移优先从 `/sys/kernel/btf/vmlinux` 读取；内核没开 RANDSTRUCT 但缺 BTF 时用内置的通用布局，开了 RANDSTRUCT 就必须有 BTF。
 
 ## 怎么用
 
@@ -30,7 +30,7 @@
 - `⚠️零宽`：raw 热补丁生效但布局没准备好，或者正在用 kprobe 兜底
 - `❌零宽`：零宽防护不可用或没开
 
-刷新模块列表就能看到新状态。点 **Action** 可以实时查看守护进程、内核规则表和零宽模式（只读，不会枚举应用包）。想看和最新配置的对比，用 root 执行 `fgp-sync --status`，会多打印一行 `zero_width: <模式> (layout ...)`。卡片和 Action 会按系统语言显示中文或英文。
+刷新模块列表就能看到新状态。点 **Action** 可以实时查看守护进程、内核规则表和零宽模式（只读，不会枚举应用包）。想看和最新配置的对比，用 root 执行 `/data/adb/modules/fgetpriority-next/bin/fgp-sync --status`，会多打印一行 `zero_width: <模式> (layout ...)`。卡片和 Action 会按系统语言显示中文或英文。
 
 ## 支持的内核和自己编译
 
