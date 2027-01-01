@@ -39,11 +39,60 @@ struct fgp_name_entry {
 	unsigned short flags;
 };
 
+/*
+ * Name table layout inside one kvzalloc allocation:
+ *   struct fgp_names | entries[count] | buckets[hash_cap] | strings
+ * buckets is an open-addressed table sized to a power of two >= 2 * count
+ * and stores entry index + 1 (0 is empty).  Hash keys use case-folded
+ * 64-bit FNV-1a; both lookups probe with the folded hash and then compare
+ * bytes exactly, so collisions can only add probes, never false matches.
+ */
 struct fgp_names {
 	unsigned int count;
 	unsigned int strings_len;
-	struct fgp_name_entry entries[];
+	unsigned int hash_cap;
+	unsigned int reserved;
 };
+
+#define FGP_APP_UID_SPAN (FGP_APP_UID_MAX - FGP_APP_UID_MIN + 1u)
+#define FGP_STATS_HAS_APP	1u
+#define FGP_STATS_HAS_DATA	2u
+
+static inline struct fgp_name_entry *fgp_names_entries(struct fgp_names *names)
+{
+	return (struct fgp_name_entry *)(names + 1);
+}
+
+static inline unsigned int *fgp_names_buckets(struct fgp_names *names)
+{
+	return (unsigned int *)(fgp_names_entries(names) + names->count);
+}
+
+static inline const char *fgp_names_strings(const struct fgp_names *names)
+{
+	const struct fgp_name_entry *entries =
+		(const struct fgp_name_entry *)(names + 1);
+	const unsigned int *buckets =
+		(const unsigned int *)(entries + names->count);
+
+	return (const char *)(buckets + names->hash_cap);
+}
+
+static u64 fgp_name_hash_ci(const char *name, unsigned int len)
+{
+	u64 hash = 0xcbf29ce484222325ULL;
+	unsigned int i;
+
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)name[i];
+
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+		hash ^= c;
+		hash *= 0x100000001b3ULL;
+	}
+	return hash;
+}
 
 /*
  * Per-caller hidden package counts derived from the active policy pairs and
@@ -78,11 +127,6 @@ static unsigned int fgp_staging_total;
 static unsigned int fgp_staging_len;
 static bool fgp_staging_active;
 static unsigned long long fgp_generation;
-
-static const char *fgp_names_strings(const struct fgp_names *names)
-{
-	return (const char *)(names->entries + names->count);
-}
 
 static __always_inline bool fgp_policy_caller_has_rules(unsigned int appid)
 {
@@ -154,7 +198,8 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 					   struct fgp_names *names)
 {
 	struct fgp_stats *stats;
-	unsigned int i, j, callers = 0, idx = 0;
+	unsigned char *flags_by_appid = NULL;
+	unsigned int i, callers = 0, idx = 0;
 
 	if (!policy || !policy->count)
 		return NULL;
@@ -168,11 +213,36 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 			 GFP_KERNEL);
 	if (!stats)
 		return NULL;
+	if (names && names->count) {
+		struct fgp_name_entry *entries = fgp_names_entries(names);
+
+		flags_by_appid = kvzalloc(FGP_APP_UID_SPAN, GFP_KERNEL);
+		if (!flags_by_appid) {
+			kvfree(stats);
+			return NULL;
+		}
+		for (i = 0; i < names->count; i++) {
+			const struct fgp_name_entry *ent = &entries[i];
+			unsigned int off;
+			unsigned char flags = 0;
+
+			if (ent->appid < FGP_APP_UID_MIN ||
+			    ent->appid > FGP_APP_UID_MAX)
+				continue;
+			off = ent->appid - FGP_APP_UID_MIN;
+			if (ent->flags & FGP_NAME_FLAG_APP_DIR)
+				flags |= FGP_STATS_HAS_APP;
+			if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
+				flags |= FGP_STATS_HAS_DATA;
+			flags_by_appid[off] |= flags;
+		}
+	}
 	stats->count = callers;
 	for (i = 0; i < policy->count; i++) {
 		unsigned int caller = policy->pairs[i].caller;
 		unsigned int target = policy->pairs[i].target;
 		struct fgp_caller_stat *rec;
+		unsigned char flags = 0;
 
 		if (!i || caller != policy->pairs[i - 1].caller) {
 			rec = &stats->recs[idx++];
@@ -180,35 +250,19 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 		} else {
 			rec = &stats->recs[idx - 1];
 		}
-		if (!names)
-			continue;
 		/*
-		 * Count each hidden target appId at most once per caller: shared
-		 * appIds can own several package names, but the parent-directory
-		 * guard must not subtract the same target twice.
+		 * Pairs are unique per (caller, target), so a shared appId with
+		 * several package names is still counted at most once per caller.
 		 */
-		{
-			bool has_app = false, has_data = false;
-
-			for (j = 0; j < names->count; j++) {
-				const struct fgp_name_entry *ent =
-					&names->entries[j];
-
-				if (ent->appid != target)
-					continue;
-				if (ent->flags & FGP_NAME_FLAG_APP_DIR)
-					has_app = true;
-				if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
-					has_data = true;
-				if (has_app && has_data)
-					break;
-			}
-			if (has_app)
-				rec->app_hidden++;
-			if (has_data)
-				rec->data_hidden++;
-		}
+		if (flags_by_appid &&
+		    target >= FGP_APP_UID_MIN && target <= FGP_APP_UID_MAX)
+			flags = flags_by_appid[target - FGP_APP_UID_MIN];
+		if (flags & FGP_STATS_HAS_APP)
+			rec->app_hidden++;
+		if (flags & FGP_STATS_HAS_DATA)
+			rec->data_hidden++;
 	}
+	kvfree(flags_by_appid);
 	/* Compact away callers that would hide nothing. */
 	{
 		unsigned int out = 0;
@@ -267,33 +321,77 @@ static bool fgp_policy_caller_stats(unsigned int caller,
 	return found;
 }
 
-static unsigned int fgp_policy_appid_by_name(const char *name,
-					     unsigned int len)
+/*
+ * Package name lookup.  Both variants probe the case-folded hash table
+ * without locking or allocating (rcu_read_lock only) and confirm every hit
+ * with an exact byte comparison.
+ */
+static unsigned int fgp_policy_appid_by_name_lookup(const char *name,
+						    unsigned int len,
+						    bool fold_case)
 {
 	struct fgp_names *names;
+	const struct fgp_name_entry *entries;
+	const unsigned int *buckets;
 	const char *strings;
 	unsigned int appid = 0;
-	unsigned int i;
+	unsigned int slot, probes, mask;
+	u64 hash;
 
-	if (!name || !len)
+	if (!name || !len || len > FGP_NAME_MAX_LEN)
 		return 0;
 
 	rcu_read_lock();
 	names = rcu_dereference(fgp_active_names);
-	if (names) {
-		strings = fgp_names_strings(names);
-		for (i = 0; i < names->count; i++) {
-			const struct fgp_name_entry *ent = &names->entries[i];
+	if (!names || !names->hash_cap) {
+		rcu_read_unlock();
+		return 0;
+	}
+	entries = (const struct fgp_name_entry *)(names + 1);
+	buckets = (const unsigned int *)(entries + names->count);
+	strings = (const char *)(buckets + names->hash_cap);
+	mask = names->hash_cap - 1u;
+	hash = fgp_name_hash_ci(name, len);
+	slot = (unsigned int)hash & mask;
+	for (probes = 0; probes < names->hash_cap; probes++) {
+		unsigned int bucket = buckets[slot];
+		const struct fgp_name_entry *ent;
 
-			if (ent->len == len &&
-			    memcmp(strings + ent->off, name, len) == 0) {
+		if (!bucket)
+			break;
+		ent = &entries[bucket - 1u];
+		if (ent->len == len) {
+			const char *cand = strings + ent->off;
+			unsigned int j;
+
+			for (j = 0; j < len; j++) {
+				char a = cand[j];
+				char b = name[j];
+
+				if (fold_case) {
+					if (a >= 'A' && a <= 'Z')
+						a += 'a' - 'A';
+					if (b >= 'A' && b <= 'Z')
+						b += 'a' - 'A';
+				}
+				if (a != b)
+					break;
+			}
+			if (j == len) {
 				appid = ent->appid;
 				break;
 			}
 		}
+		slot = (slot + 1u) & mask;
 	}
 	rcu_read_unlock();
 	return appid;
+}
+
+static unsigned int fgp_policy_appid_by_name(const char *name,
+					     unsigned int len)
+{
+	return fgp_policy_appid_by_name_lookup(name, len, false);
 }
 
 /*
@@ -303,43 +401,7 @@ static unsigned int fgp_policy_appid_by_name(const char *name,
 static unsigned int fgp_policy_appid_by_name_ci(const char *name,
 						unsigned int len)
 {
-	struct fgp_names *names;
-	const char *strings;
-	unsigned int appid = 0;
-	unsigned int i;
-
-	if (!name || !len || len > FGP_NAME_MAX_LEN)
-		return 0;
-
-	rcu_read_lock();
-	names = rcu_dereference(fgp_active_names);
-	if (names) {
-		strings = fgp_names_strings(names);
-		for (i = 0; i < names->count; i++) {
-			const struct fgp_name_entry *ent = &names->entries[i];
-			unsigned int j;
-
-			if (ent->len != len)
-				continue;
-			for (j = 0; j < len; j++) {
-				char a = strings[ent->off + j];
-				char b = name[j];
-
-				if (a >= 'A' && a <= 'Z')
-					a += 'a' - 'A';
-				if (b >= 'A' && b <= 'Z')
-					b += 'a' - 'A';
-				if (a != b)
-					break;
-			}
-			if (j == len) {
-				appid = ent->appid;
-				break;
-			}
-		}
-	}
-	rcu_read_unlock();
-	return appid;
+	return fgp_policy_appid_by_name_lookup(name, len, true);
 }
 
 static int fgp_genl_version_ok(struct genl_info *info)
@@ -604,14 +666,24 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	if (count) {
+		struct fgp_name_entry *entries;
+		unsigned int *buckets;
+		unsigned int cap = 2;
+
+		while (cap < count * 2u)
+			cap <<= 1;
 		bytes = sizeof(*new_names) +
-			count * sizeof(struct fgp_name_entry) + strings_len;
+			(size_t)count * sizeof(struct fgp_name_entry) +
+			(size_t)cap * sizeof(unsigned int) + strings_len;
 		new_names = kvzalloc(bytes, GFP_KERNEL);
 		if (!new_names)
 			return -ENOMEM;
 		new_names->count = count;
 		new_names->strings_len = strings_len;
-		strings = (char *)(new_names->entries + count);
+		new_names->hash_cap = cap;
+		entries = fgp_names_entries(new_names);
+		buckets = fgp_names_buckets(new_names);
+		strings = (char *)fgp_names_strings(new_names);
 
 		off = 0;
 		strings_len = 0;
@@ -621,15 +693,24 @@ static int fgp_cmd_set_names(struct sk_buff *skb, struct genl_info *info)
 			memcpy(&rec, blob + off, sizeof(rec));
 			off += sizeof(rec);
 			memcpy(strings + strings_len, blob + off, rec.name_len);
-			new_names->entries[i].appid = rec.appid;
-			new_names->entries[i].off = strings_len;
-			new_names->entries[i].len = rec.name_len;
-			new_names->entries[i].flags =
+			entries[i].appid = rec.appid;
+			entries[i].off = strings_len;
+			entries[i].len = rec.name_len;
+			entries[i].flags =
 				rec.flags &
 				(FGP_NAME_FLAG_APP_DIR | FGP_NAME_FLAG_DATA_DIR);
 			off += rec.name_len;
 			strings_len += rec.name_len;
 			i++;
+		}
+		for (i = 0; i < count; i++) {
+			u64 hash = fgp_name_hash_ci(strings + entries[i].off,
+						    entries[i].len);
+			unsigned int slot = (unsigned int)hash & (cap - 1u);
+
+			while (buckets[slot])
+				slot = (slot + 1u) & (cap - 1u);
+			buckets[slot] = i + 1u;
 		}
 	}
 
