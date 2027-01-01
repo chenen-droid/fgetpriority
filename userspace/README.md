@@ -51,6 +51,8 @@ With no mode flag, `--once` is the default.
   Read `kernel_pairs` only when `kernel_available=1`. The optional `last_apps`
   and `last_pairs` describe the last applied or unchanged configuration. A
   confirmed clear reports `last_clear_reason` (missing, invalid or empty).
+  `name_sync` is `ok`, `degraded` (the name or layout table failed to sync and
+  the card shows a path-table warning) or `unsupported` (older kernel).
 
 ### Root manager status
 
@@ -108,7 +110,8 @@ State files live in `/data/adb/modules/fgetpriority-next/`.
 The daemon holds the lock for its lifetime. Clients send requests to the
 running daemon through the request files and a `SIGUSR1` wakeup. If a
 direct writer owns the lock or the daemon is starting, contenders wait up
-to 10 seconds for the lock or the daemon PID. A direct CLI holds the lock
+to 30 seconds for the lock or the daemon PID, polling with a delay that grows
+from 20 ms to 200 ms. A direct CLI holds the lock
 while checking pause, resolving inputs, updating markers and submitting
 both tables. Read-only commands do not need the lock.
 
@@ -174,14 +177,27 @@ empty table to override external writers.
   single-threaded daemon blocks `SIGUSR1` during work. The next `ppoll`
   atomically unblocks it so a request arriving during confirmation wakes the
   loop even if no files change. This also works while paused or without
-  inotify. The parsed package database is cached while `packages.list` is
-  unchanged, so configuration-only changes no longer rerun the
-  PackageManager command; the cache is invalidated when `packages.list`
-  changes or loading fails.
+  inotify. The parsed package database (including `app_dir` results from
+  `cmd package list packages -f`) and system-package flags are cached while
+  `packages.list` is unchanged, so configuration-only changes do not rerun the
+  PackageManager commands. A failed system-flag query only invalidates that
+  flag set; the base database is kept.
+- **Failure backoff**: a failed main sync retries after 2, 4, 8, 16, 32, 64
+  and then 120 s. A changed config/package stamp, an inotify change event or a
+  manual `--once`/`--resume` resets the delay to 2 s and retries immediately.
+  Failed retries keep the existing inotify watcher; it is rebuilt only after a
+  reattach/queue-overflow or watch error.
+- **Name and layout sync**: local validation errors (`InvalidInput`) and an
+  explicit kernel `-EINVAL` are permanent, so they are not retried on a timer
+  until a new explicit sync event arrives. Transient transport errors keep the
+  exponential backoff up to 120 s. A failure marks `name_sync=degraded`, warns
+  on the module card (normal cards are unchanged) and makes control replies
+  return failure even when the policy table itself was applied.
 - **State safety**: after a failed submission (including a failed periodic
   reconciliation) the cached kernel state is treated as unknown and the
-  revocation latch is released, so the next sync—and the 2 s retry—always
-  re-submits.
+  revocation latch is released, so the next sync always re-submits. Identical
+  status states are not rewritten, and `last_update_unix` only changes on a
+  real applied/cleared operation.
 - **Observed kernel state (GET_STATE)**: the kernel increments a 64-bit
   `generation` on every accepted commit and exposes `generation` + active
   `count` through `FGP_CMD_GET_STATE`. After each successful apply the daemon
