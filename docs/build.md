@@ -237,8 +237,9 @@ void __cfi_check(unsigned long long id, void *ptr, void *diag)
 源码 `kernel/zwc.c`（unity build 进 `main.c`），raw 挂钩 `link_path_walk`。**不需要额外的 Kconfig/编译开关**，构建方式与普通 ko 相同，但有以下兼容与校验点：
 
 - **结构体布局**：偏移由 userspace 经 BTF（`/sys/kernel/btf/vmlinux`）下发。编译时 `FGP_ZWC_RANDSTRUCT` 按目标内核 `CONFIG_RANDSTRUCT` / `CONFIG_RANDSTRUCT_FULL` / `CONFIG_RANDSTRUCT_PERFORMANCE` / `CONFIG_GCC_PLUGIN_RANDSTRUCT*` 判定：
-  - 为 0（4.19 / 5.4 及未开 randstruct 的 GKI）时，缺 BTF 也能用编译期天然布局（`nd_dentry=8`、`nd_flags=56`、`d_parent=24`，4.19–6.18 的 `nameidata`/`dentry` 前缀一致），`openat2 LOOKUP_IN_ROOT` 与相对路径基路径检查都生效；
+  - 为 0（4.19 / 5.4 及未开 randstruct 的 GKI）时，缺 BTF 也能用编译期天然布局（`nd_dentry=8`、`nd_flags=56`、`d_parent=24`、`nd_path=0`，4.19–6.18 的 `nameidata`/`dentry` 前缀一致），`openat2 LOOKUP_IN_ROOT` 与相对路径基路径检查都生效；
   - 为 1 时不猜偏移，必须由 userspace 下发 BTF 才标记布局就绪，否则只有绝对路径检查（`⚠️零宽`）。
+  - **布局协议版本 2**：`struct fgp_layout` 尾部追加 `nameidata_path_off`（20 字节）；内核同时接受旧 userspace 的 16 字节 version 1（此时 `nd_path` 不可用，相对路径回退旧 dentry 快照）。新 userspace 先发 20 字节，被旧内核 `-EINVAL`/不支持拒绝时自动回退重发 16 字节。
   - **构建配置里的 randstruct 必须和真机一致**（方案 B/C 用的是目标源码/defconfig，通常自动一致；手工加兼容头时别误开/误关）。
 - **raw 挂钩不再自补丁**（v0.0.15）：init 时把 `link_path_walk` 解析进 `fgp_zwc_link_path_walk_fn`，经 `__nocfi` 指针调用，解决模块与内核镜像距离超过 ±128MB 时原来递归自补丁失败的问题。`__nocfi` 在 `kernel.h` 已有 `#ifndef` 兜底，4.19/5.4 头文件没有也能编。
 - **调用点扫描**：遍历 `fgp_zwc_callers`（`path_lookupat`、`path_parentat`、`path_openat`、`filename_lookup`、`filename_parentat`、`__filename_parentat`、`do_filp_open`、`do_tmpfile`、`do_o_path` 及各自 `.cold`）里目标为 `link_path_walk` 或 CFI jump table 入口的 BL/B。依赖 kallsyms 能看到这些符号（`CONFIG_KALLSYMS_ALL=y` 仍必须；static/LTO 符号由仓库自带 kallsyms walker 找）。老内核缺某个函数名返回 `-ENOENT` 会跳过；一个调用点都没有才退 kprobe。
@@ -249,11 +250,12 @@ void __cfi_check(unsigned long long id, void *ptr, void *diag)
   - 4.19 的 `__vmalloc_node_range` 就是 9 参（末尾 `const void *caller`），与 `fgp_vmalloc_range_fn` 一致；若某魔改内核原型不同，在构建副本里改该 typedef。
   - `VM_FLUSH_RESET_PERMS` 需要 ≥4.16，4.19 有；`asm/pgtable.h`、`linux/cpu.h` 4.19 也都有。
 - **4.19 / 5.4 兼容**：`copy_from_kernel_nofault` 在 `<5.8` 由 `main.c` 的 `__weak` 回退（内部 `set_fs(KERNEL_DS)`）提供，**不用**像 `copy_from_user_nofault` 那样在构建副本打补丁；`take_dentry_name_snapshot` / `release_dentry_name_snapshot` 经 `kallsyms_lookup_name` 解析，缺失只禁用相对路径基路径检查（打 warning），不影响加载。`stop_machine`、`krealloc`、`cpu_online_mask` 4.19 均有。
+- **相对路径基路径（阶段 2A）**：`nd->path` 偏移由布局 version 2 下发，内核经 `kallsyms_lookup_name("d_path")` 解析并在 `__nocfi` 包装下调用 `d_path()`（`GFP_ATOMIC` 临时缓冲，4096 字节，用完即释放），把绝对基准路径解析进组件栈后再解析相对路径，修复深目录（>128 组件）截断与挂载边界绕过；`LOOKUP_IN_ROOT` 下 `..` 弹出不得越过基路径。`d_path` 不可用或失败时回退旧 dentry 快照逻辑（fail-open）。
 - **解析逻辑修复**（v0.0.13 `a293a45`）：遇到 `Android<零宽>/data/../..` 时先标记 blocked 再做 `..` 回溯，纯软件逻辑，无构建影响。
 - **真机校验（dmesg）**：
   - `zwc: raw link_path_walk hook active (N site(s))` 或 `(N site(s), near-island veneer)` = raw 生效（`✅零宽`）；
   - `zwc: natural layout ready (randstruct disabled)` = 无 BTF 天然布局生效；
-  - `zwc: layout ready (nd_dentry=.. nd_flags=.. d_parent=..)` = userspace 下发了 BTF 偏移；
+  - `zwc: layout ready (nd_dentry=.. nd_flags=.. d_parent=.. nd_path=..)` = userspace 下发了 BTF 偏移（旧 16 字节布局显示 `nd_path=n/a 0`）；
   - `zwc: kprobe fallback active (higher per-lookup cost)` = 退回 kprobe（`⚠️零宽`），看前一行 `zwc: raw patch failed: <err>` / `scanning ... failed` 定位原因；
   - `zwc: link_path_walk unresolved` = kallsyms 找不到符号，零宽不生效，但不影响 getpriority 隐藏部分加载。
   - 状态显示和 BTF 偏移下发都在 userspace（`bin/fgp-sync`）：安装包必须带同版本（v0.0.13+）bin，旧 bin 配新 ko 不会下发布局。

@@ -190,9 +190,12 @@ empty table to override external writers.
 - **Name and layout sync**: local validation errors (`InvalidInput`) and an
   explicit kernel `-EINVAL` are permanent, so they are not retried on a timer
   until a new explicit sync event arrives. Transient transport errors keep the
-  exponential backoff up to 120 s. A failure marks `name_sync=degraded`, warns
-  on the module card (normal cards are unchanged) and makes control replies
-  return failure even when the policy table itself was applied.
+  exponential backoff up to 120 s. The layout is sent in the 20-byte version 2
+  format; when an older kernel rejects that format the client falls back once
+  to the 16-byte version 1 layout before classifying the failure. A failure
+  marks `name_sync=degraded`, warns on the module card (normal cards are
+  unchanged) and makes control replies return failure even when the policy
+  table itself was applied.
 - **State safety**: after a failed submission (including a failed periodic
   reconciliation) the cached kernel state is treated as unknown and the
   revocation latch is released, so the next sync always re-submits. Identical
