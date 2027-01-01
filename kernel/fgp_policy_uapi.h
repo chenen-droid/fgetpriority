@@ -107,14 +107,21 @@ struct fgp_name_rec {
  * zero-width path guard reads.  They are resolved from /sys/kernel/btf/vmlinux
  * by userspace because struct nameidata and struct dentry may be randomized.
  * Offsets are absolute byte offsets from the start of the structure.
+ *
+ * Version 1 is 16 bytes (FGP_LAYOUT_V1_BYTES).  Version 2 appends
+ * nameidata_path_off (20 bytes); kernels accept both lengths, and version 2
+ * requires the full 20-byte payload.  Newer userspace falls back to a 16-byte
+ * version 1 payload when the kernel rejects the extended layout.
  */
-#define FGP_LAYOUT_VERSION 1u
+#define FGP_LAYOUT_VERSION 2u
+#define FGP_LAYOUT_V1_BYTES 16u
 
 struct fgp_layout {
 	unsigned int version;
 	unsigned int nameidata_dentry_off; /* nd->path.dentry */
 	unsigned int nameidata_flags_off;  /* nd->flags */
 	unsigned int dentry_parent_off;    /* dentry->d_parent */
+	unsigned int nameidata_path_off;   /* nd->path (version 2+) */
 };
 
 #endif /* __FGP_POLICY_UAPI_H */

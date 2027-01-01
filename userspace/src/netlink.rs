@@ -30,7 +30,8 @@ const ZWC_MODE_SHIFT: u32 = 1;
 const ZWC_MODE_OFF: u32 = 1;
 const ZWC_MODE_RAW: u32 = 2;
 const ZWC_MODE_KPROBE: u32 = 3;
-const LAYOUT_LEN: usize = 16;
+const LAYOUT_LEN_V1: usize = 16;
+const LAYOUT_LEN: usize = 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ZwcMode {
@@ -185,12 +186,27 @@ fn encode_command(family: u16, cmd: u8, blob: Option<&[u8]>, seq: u32) -> Vec<u8
 }
 
 fn encode_layout(layout: &Layout) -> Vec<u8> {
-    let mut out = Vec::with_capacity(LAYOUT_LEN);
+    let mut out = if layout.version >= 2 {
+        Vec::with_capacity(LAYOUT_LEN)
+    } else {
+        Vec::with_capacity(LAYOUT_LEN_V1)
+    };
     out.extend_from_slice(&layout.version.to_ne_bytes());
     out.extend_from_slice(&layout.nameidata_dentry_off.to_ne_bytes());
     out.extend_from_slice(&layout.nameidata_flags_off.to_ne_bytes());
     out.extend_from_slice(&layout.dentry_parent_off.to_ne_bytes());
+    if layout.version >= 2 {
+        out.extend_from_slice(&layout.nameidata_path_off.to_ne_bytes());
+    }
     out
+}
+
+fn legacy_layout(layout: &Layout) -> Layout {
+    Layout {
+        version: 1,
+        nameidata_path_off: 0,
+        ..*layout
+    }
 }
 
 fn parse_family_id(reply: &[u8]) -> Option<u16> {
@@ -416,13 +432,32 @@ pub fn submit_names(
     }
 }
 
-/// Layout offsets are optional on older kernels.
+/// Layout offsets are optional on older kernels.  A 20-byte version 2
+/// layout is rejected with -EINVAL by kernels that only know the 16-byte
+/// version 1 format, so fall back once to the legacy encoding; transient
+/// transport errors are retried as-is and never trigger the fallback.
+fn layout_rejected_legacy(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::InvalidInput
+        || err.kind() == std::io::ErrorKind::Unsupported
+    {
+        return true;
+    }
+    cfg!(any(target_os = "linux", target_os = "android")) && err.raw_os_error() == Some(22)
+}
+
 pub fn submit_layout(
     layout: &Layout,
-    write: impl FnOnce(&Layout) -> std::io::Result<()>,
+    mut write: impl FnMut(&Layout) -> std::io::Result<()>,
 ) -> SubmitStatus {
     match write(layout) {
         Ok(()) => SubmitStatus::Ok,
+        Err(e) if layout.version >= 2 && layout_rejected_legacy(&e) => {
+            let legacy = legacy_layout(layout);
+            match write(&legacy) {
+                Ok(()) => SubmitStatus::Ok,
+                Err(e) => submit_error(e),
+            }
+        }
         Err(e) => submit_error(e),
     }
 }
@@ -1068,24 +1103,107 @@ mod tests {
     #[test]
     fn encodes_layout_command_with_layout_attribute() {
         let layout = Layout {
-            version: 1,
+            version: 2,
             nameidata_dentry_off: 0x18,
             nameidata_flags_off: 0x38,
             dentry_parent_off: 0x20,
+            nameidata_path_off: 0x10,
         };
         let blob = encode_layout(&layout);
         assert_eq!(blob.len(), LAYOUT_LEN);
-        assert_eq!(get_u32(&blob, 0), 1);
+        assert_eq!(get_u32(&blob, 0), 2);
         assert_eq!(get_u32(&blob, 4), 0x18);
         assert_eq!(get_u32(&blob, 8), 0x38);
         assert_eq!(get_u32(&blob, 12), 0x20);
+        assert_eq!(get_u32(&blob, 16), 0x10);
         let msg = encode_command_attr(0x42, FGP_CMD_SET_LAYOUT, FGP_ATTR_LAYOUT, Some(&blob), 102);
         assert_eq!(msg[16], FGP_CMD_SET_LAYOUT);
         assert_eq!(get_u16(&msg, 20) as usize, 4 + LAYOUT_LEN);
         assert_eq!(get_u16(&msg, 22), FGP_ATTR_LAYOUT);
-        assert_eq!(&msg[24..40], &blob[..]);
-        assert_eq!(get_u32(&msg, 0), 40);
-        assert_eq!(msg.len(), 40);
+        assert_eq!(&msg[24..44], &blob[..]);
+        assert_eq!(get_u32(&msg, 0), 44);
+        assert_eq!(msg.len(), 44);
+
+        let legacy = legacy_layout(&layout);
+        let blob = encode_layout(&legacy);
+        assert_eq!(blob.len(), LAYOUT_LEN_V1);
+        assert_eq!(get_u32(&blob, 0), 1);
+        assert_eq!(get_u32(&blob, 4), 0x18);
+        assert_eq!(get_u32(&blob, 8), 0x38);
+        assert_eq!(get_u32(&blob, 12), 0x20);
+    }
+
+    #[test]
+    fn submit_layout_falls_back_to_legacy_on_format_rejection() {
+        let layout = Layout {
+            version: 2,
+            nameidata_dentry_off: 0x18,
+            nameidata_flags_off: 0x38,
+            dentry_parent_off: 0x20,
+            nameidata_path_off: 0x10,
+        };
+        let mut seen = Vec::new();
+        let status = submit_layout(&layout, |layout| {
+            seen.push(*layout);
+            if layout.version >= 2 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "old kernel rejected layout",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(status, SubmitStatus::Ok);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], layout);
+        assert_eq!(seen[1].version, 1);
+        assert_eq!(seen[1].nameidata_path_off, 0);
+        assert_eq!(seen[1].nameidata_dentry_off, 0x18);
+        assert_eq!(seen[1].nameidata_flags_off, 0x38);
+        assert_eq!(seen[1].dentry_parent_off, 0x20);
+    }
+
+    #[test]
+    fn submit_layout_fallback_failure_is_permanent() {
+        let layout = Layout {
+            version: 2,
+            nameidata_dentry_off: 0x18,
+            nameidata_flags_off: 0x38,
+            dentry_parent_off: 0x20,
+            nameidata_path_off: 0x10,
+        };
+        let mut attempts = 0;
+        let status = submit_layout(&layout, |_| {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rejected",
+            ))
+        });
+        assert!(matches!(status, SubmitStatus::Permanent(_)));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn submit_layout_does_not_fall_back_on_transport_error() {
+        let layout = Layout {
+            version: 2,
+            nameidata_dentry_off: 0x18,
+            nameidata_flags_off: 0x38,
+            dentry_parent_off: 0x20,
+            nameidata_path_off: 0x10,
+        };
+        let mut attempts = 0;
+        let status = submit_layout(&layout, |_| {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "timed out",
+            ))
+        });
+        assert!(matches!(status, SubmitStatus::Retryable(_)));
+        assert_eq!(attempts, 1);
     }
 
     #[test]

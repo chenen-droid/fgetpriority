@@ -140,8 +140,12 @@ static inline bool fgp_hide_path_match(const unsigned char *kinds,
 				       unsigned int idx, unsigned char enc)
 {
 	unsigned int i, first;
-	unsigned int prev2_kind = kinds[idx - 2] & FGP_ZWC_KIND_MASK;
-	unsigned int prev_kind = kinds[idx - 1] & FGP_ZWC_KIND_MASK;
+	unsigned int prev2_kind, prev_kind;
+
+	if (idx < 2)
+		return false;
+	prev2_kind = kinds[idx - 2] & FGP_ZWC_KIND_MASK;
+	prev_kind = kinds[idx - 1] & FGP_ZWC_KIND_MASK;
 
 	if (prev2_kind == FGP_ZWC_KIND_ANDROID &&
 	    fgp_zwc_dir_kind(prev_kind)) {

@@ -254,6 +254,7 @@ fn failed_layout_push_retries_until_success() {
         nameidata_dentry_off: 8,
         nameidata_flags_off: 56,
         dentry_parent_off: 24,
+        nameidata_path_off: 0,
     };
     let mut retry = LayoutRetry::new(&layout, &push);
     let t0 = Instant::now();

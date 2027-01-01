@@ -26,6 +26,7 @@
 #include <linux/namei.h>
 #include <linux/path.h>
 #include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/stddef.h>
 #include <linux/string.h>
 
@@ -80,6 +81,8 @@ struct fgp_zwc_nameidata_prefix {
 	unsigned int flags;
 };
 
+#define FGP_ZWC_NATURAL_ND_PATH_OFF \
+	offsetof(struct fgp_zwc_nameidata_prefix, path)
 #define FGP_ZWC_NATURAL_ND_DENTRY_OFF \
 	(offsetof(struct fgp_zwc_nameidata_prefix, path) + \
 	 offsetof(struct path, dentry))
@@ -93,18 +96,23 @@ struct fgp_zwc_nameidata_prefix {
  * They are packed into one 64-bit word so a reader takes a consistent snapshot
  * even when userspace replaces a tentative natural preset with the real BTF
  * layout: bits 0..10 nd_dentry_off, 11..21 nd_flags_off, 22..31 d_parent_off,
- * bit 62 natural preset marker, bit 63 valid.
+ * 32..42 nd_path_off + 1 (0 means the 16-byte version 1 layout did not carry
+ * nd->path), bit 62 natural preset marker, bit 63 valid.
  */
 #define FGP_ZWC_LAYOUT_VALID	(1ULL << 63)
 #define FGP_ZWC_LAYOUT_NATURAL	(1ULL << 62)
 #define FGP_ZWC_LAYOUT_D_MASK	0x7ffULL
 #define FGP_ZWC_LAYOUT_F_MASK	0x7ffULL
 #define FGP_ZWC_LAYOUT_P_MASK	0x3ffULL
+#define FGP_ZWC_LAYOUT_N_MASK	0x7ffULL
+#define FGP_ZWC_LAYOUT_N_SHIFT	32
 
 struct fgp_zwc_layout {
 	unsigned int nd_dentry_off;
 	unsigned int nd_flags_off;
 	unsigned int dentry_parent_off;
+	unsigned int nd_path_off;
+	bool nd_path_valid;
 };
 
 static u64 fgp_zwc_layout_word;
@@ -112,6 +120,7 @@ static u64 fgp_zwc_layout_word;
 static inline bool fgp_zwc_layout_snapshot(struct fgp_zwc_layout *layout)
 {
 	u64 word = READ_ONCE(fgp_zwc_layout_word);
+	unsigned int path_code;
 
 	if (!(word & FGP_ZWC_LAYOUT_VALID))
 		return false;
@@ -120,6 +129,10 @@ static inline bool fgp_zwc_layout_snapshot(struct fgp_zwc_layout *layout)
 		(unsigned int)((word >> 11) & FGP_ZWC_LAYOUT_F_MASK);
 	layout->dentry_parent_off =
 		(unsigned int)((word >> 22) & FGP_ZWC_LAYOUT_P_MASK);
+	path_code = (unsigned int)((word >> FGP_ZWC_LAYOUT_N_SHIFT) &
+				   FGP_ZWC_LAYOUT_N_MASK);
+	layout->nd_path_valid = path_code != 0;
+	layout->nd_path_off = path_code ? path_code - 1u : 0u;
 	return true;
 }
 
@@ -129,6 +142,8 @@ static int (*fgp_zwc_link_path_walk_fn)(const char *name, void *nd);
 static void (*fgp_zwc_take_name_fn)(struct name_snapshot *snap,
 				    struct dentry *dentry);
 static void (*fgp_zwc_release_name_fn)(struct name_snapshot *snap);
+static char *(*fgp_zwc_d_path_fn)(const struct path *path, char *buf,
+				  int buflen);
 
 static noinline __nocfi void fgp_zwc_call_take_name(struct name_snapshot *snap,
 						    struct dentry *dentry)
@@ -148,6 +163,17 @@ fgp_zwc_call_release_name(struct name_snapshot *snap)
 
 	if (fn)
 		fn(snap);
+}
+
+static noinline __nocfi char *fgp_zwc_call_d_path(const struct path *path,
+						  char *buf, int buflen)
+{
+	char *(*fn)(const struct path *, char *, int) =
+		READ_ONCE(fgp_zwc_d_path_fn);
+
+	if (!fn)
+		return ERR_PTR(-ENOENT);
+	return fn(path, buf, buflen);
 }
 
 struct fgp_zwc_parse {
@@ -201,9 +227,15 @@ unsigned int fgp_zwc_state(void)
 
 static u64 fgp_zwc_layout_pack(const struct fgp_layout *layout)
 {
+	u64 path_code = 0;
+
+	if (layout->version >= 2u)
+		path_code = ((u64)layout->nameidata_path_off &
+			     FGP_ZWC_LAYOUT_N_MASK) + 1u;
 	return ((u64)layout->nameidata_dentry_off & FGP_ZWC_LAYOUT_D_MASK) |
 	       (((u64)layout->nameidata_flags_off & FGP_ZWC_LAYOUT_F_MASK) << 11) |
 	       (((u64)layout->dentry_parent_off & FGP_ZWC_LAYOUT_P_MASK) << 22) |
+	       (path_code << FGP_ZWC_LAYOUT_N_SHIFT) |
 	       FGP_ZWC_LAYOUT_VALID;
 }
 
@@ -244,10 +276,13 @@ static int fgp_zwc_install_layout(const struct fgp_layout *layout,
 		if (cmpxchg(&fgp_zwc_layout_word, old, want) == old) {
 			if (old & FGP_ZWC_LAYOUT_VALID)
 				pr_info("zwc: BTF layout replaces natural preset\n");
-			pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u)\n",
+			pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u nd_path=%s%u)\n",
 				layout->nameidata_dentry_off,
 				layout->nameidata_flags_off,
-				layout->dentry_parent_off);
+				layout->dentry_parent_off,
+				layout->version >= 2u ? "" : "n/a ",
+				layout->version >= 2u ?
+					layout->nameidata_path_off : 0u);
 			return 0;
 		}
 		old = READ_ONCE(fgp_zwc_layout_word);
@@ -256,7 +291,8 @@ static int fgp_zwc_install_layout(const struct fgp_layout *layout,
 
 int fgp_zwc_set_layout(const struct fgp_layout *layout)
 {
-	if (!layout || layout->version != FGP_LAYOUT_VERSION)
+	if (!layout ||
+	    (layout->version != 1u && layout->version != FGP_LAYOUT_VERSION))
 		return -EINVAL;
 	if ((layout->nameidata_dentry_off & 7u) ||
 	    layout->nameidata_dentry_off > 1024u)
@@ -266,6 +302,10 @@ int fgp_zwc_set_layout(const struct fgp_layout *layout)
 		return -EINVAL;
 	if ((layout->dentry_parent_off & 7u) ||
 	    layout->dentry_parent_off > 512u)
+		return -EINVAL;
+	if (layout->version >= 2u &&
+	    ((layout->nameidata_path_off & 7u) ||
+	     layout->nameidata_path_off > 1024u))
 		return -EINVAL;
 
 	return fgp_zwc_install_layout(layout, false);
@@ -311,6 +351,7 @@ static void fgp_zwc_use_natural_layout(void)
 		.nameidata_dentry_off = FGP_ZWC_NATURAL_ND_DENTRY_OFF,
 		.nameidata_flags_off = FGP_ZWC_NATURAL_ND_FLAGS_OFF,
 		.dentry_parent_off = FGP_ZWC_NATURAL_DENTRY_PARENT_OFF,
+		.nameidata_path_off = FGP_ZWC_NATURAL_ND_PATH_OFF,
 	};
 	int ret;
 
@@ -539,7 +580,7 @@ static void fgp_hide_push(struct fgp_hide_parse *st, const char *raw,
 
 static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
 			       unsigned int len, int caller_appid,
-			       bool path_ascii)
+			       bool path_ascii, unsigned int min_floor)
 {
 	unsigned int i = 0;
 
@@ -560,7 +601,7 @@ static void fgp_hide_parse_str(struct fgp_hide_parse *st, const char *s,
 		if (clen == 1 && s[start] == '.')
 			continue;
 		if (clen == 2 && s[start] == '.' && s[start + 1] == '.') {
-			if (st->n)
+			if (st->n > min_floor)
 				st->n--;
 			continue;
 		}
@@ -623,6 +664,74 @@ static unsigned int fgp_hide_collect_base(struct dentry *dentry,
 	return count;
 }
 
+static noinline void fgp_hide_push_snapshot_base(const void *nd,
+						 const struct fgp_zwc_layout *layout,
+						 struct fgp_hide_parse *st,
+						 int caller_appid)
+{
+	struct dentry *base = (struct dentry *)
+		fgp_zwc_read_ptr(nd, layout->nd_dentry_off);
+
+	if (!fgp_zwc_ptr_ok(base))
+		return;
+
+	{
+		struct fgp_hide_base hb;
+		unsigned int count;
+		int k;
+
+		count = fgp_hide_collect_base(base,
+					      layout->dentry_parent_off, &hb);
+		for (k = (int)count - 1; k >= 0; k--) {
+			const char *raw = hb.lens[k] ?
+				hb.bytes + hb.offs[k] : NULL;
+
+			fgp_hide_push(st, raw, hb.lens[k], hb.kinds[k],
+				      caller_appid);
+		}
+	}
+}
+
+/*
+ * Resolve nd->path to an absolute string with d_path() and push its
+ * components as the base stack.  Runs in the syscall's own context with a
+ * short-lived GFP_ATOMIC buffer, which is released immediately.  Returns
+ * false when the base path cannot be resolved so the caller can fall back to
+ * the old dentry snapshot walk instead of failing closed.  The buffer covers
+ * PATH_MAX so deep base directories stay ahead of the old 128-component
+ * dentry snapshot truncation.
+ */
+#define FGP_HIDE_DPATH_BYTES 4096u
+
+static noinline bool fgp_hide_push_dpath_base(const void *nd,
+					      unsigned int path_off,
+					      struct fgp_hide_parse *st,
+					      int caller_appid,
+					      unsigned int *floor)
+{
+	const struct path *p = (const struct path *)((const char *)nd + path_off);
+	char *buf, *path;
+	unsigned int len;
+
+	buf = kmalloc(FGP_HIDE_DPATH_BYTES, GFP_ATOMIC);
+	if (!buf)
+		return false;
+	path = fgp_zwc_call_d_path(p, buf, FGP_HIDE_DPATH_BYTES);
+	if (!path || IS_ERR(path) || path[0] != '/') {
+		kfree(buf);
+		return false;
+	}
+	len = strnlen(path, FGP_HIDE_DPATH_BYTES);
+	if (!len || len >= FGP_HIDE_DPATH_BYTES) {
+		kfree(buf);
+		return false;
+	}
+	fgp_hide_parse_str(st, path, len, caller_appid, false, 0);
+	*floor = st->n;
+	kfree(buf);
+	return true;
+}
+
 static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 					     int caller_appid, unsigned int len,
 					     bool ended, bool suspicious,
@@ -630,8 +739,9 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 {
 	struct fgp_hide_parse st;
 	struct fgp_zwc_layout layout = { 0 };
-	bool use_base = false;
+	bool use_base = false, in_root = false;
 	bool layout_ok;
+	unsigned int min_floor = 0;
 
 	if (!ruled)
 		return false;
@@ -641,14 +751,11 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 	layout_ok = fgp_zwc_layout_snapshot(&layout) && nd &&
 		    fgp_zwc_ptr_ok(nd);
 	if (layout_ok) {
-		use_base = name[0] != '/';
-		if (!use_base) {
-			unsigned int flags =
-				fgp_zwc_read_u32(nd, layout.nd_flags_off);
+		unsigned int flags =
+			fgp_zwc_read_u32(nd, layout.nd_flags_off);
 
-			if (flags & LOOKUP_IN_ROOT)
-				use_base = true;
-		}
+		in_root = (flags & LOOKUP_IN_ROOT) != 0;
+		use_base = name[0] != '/' || in_root;
 	}
 	/* Absolute paths outside the hidden package roots cannot match. */
 	if (name[0] == '/' && !use_base && !path_dots &&
@@ -660,28 +767,27 @@ static noinline bool fgp_zwc_should_hide_pkg(const char *name, void *nd,
 	st.overflow = false;
 
 	if (use_base) {
-		struct dentry *base = (struct dentry *)
-			fgp_zwc_read_ptr(nd, layout.nd_dentry_off);
+		bool have_path = false;
 
-		if (fgp_zwc_ptr_ok(base)) {
-			struct fgp_hide_base hb;
-			unsigned int count;
-			int k;
-
-			count = fgp_hide_collect_base(base,
-						      layout.dentry_parent_off,
-						      &hb);
-			for (k = (int)count - 1; k >= 0; k--) {
-				const char *raw = hb.lens[k] ?
-					hb.bytes + hb.offs[k] : NULL;
-
-				fgp_hide_push(&st, raw, hb.lens[k],
-					      hb.kinds[k], caller_appid);
-			}
+		if (layout_ok && layout.nd_path_valid &&
+		    READ_ONCE(fgp_zwc_d_path_fn))
+			have_path = fgp_hide_push_dpath_base(nd,
+							     layout.nd_path_off,
+							     &st, caller_appid,
+							     &min_floor);
+		if (have_path) {
+			/* Only RESOLVE_IN_ROOT keeps ".." inside the base dir. */
+			if (!in_root)
+				min_floor = 0;
+		} else {
+			fgp_hide_push_snapshot_base(nd, &layout, &st,
+						    caller_appid);
+			min_floor = 0;
 		}
 	}
 
-	fgp_hide_parse_str(&st, name, len, caller_appid, !suspicious);
+	fgp_hide_parse_str(&st, name, len, caller_appid, !suspicious,
+			   min_floor);
 	return st.blocked || st.overflow;
 }
 
@@ -902,6 +1008,10 @@ static int fgp_zwc_init(void)
 		kallsyms_lookup_name("release_dentry_name_snapshot");
 	if (!fgp_zwc_take_name_fn || !fgp_zwc_release_name_fn)
 		pr_warn("zwc: dentry name snapshot unavailable; relative base checks disabled\n");
+	fgp_zwc_d_path_fn = (typeof(fgp_zwc_d_path_fn))
+		kallsyms_lookup_name("d_path");
+	if (!fgp_zwc_d_path_fn)
+		pr_warn("zwc: d_path unavailable; relative path hide uses dentry snapshot fallback\n");
 
 	hook_p = kernel_function_lookup(fgp_hook_link_path_walk);
 	if (!hook_p)

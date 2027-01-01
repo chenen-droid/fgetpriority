@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 
 pub const BTF_PATH: &str = "/sys/kernel/btf/vmlinux";
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 const BTF_MAGIC: u16 = 0xeb9f;
 const BTF_KIND_STRUCT: u32 = 4;
@@ -24,6 +24,7 @@ pub struct Layout {
     pub nameidata_dentry_off: u32,
     pub nameidata_flags_off: u32,
     pub dentry_parent_off: u32,
+    pub nameidata_path_off: u32,
 }
 
 struct PathRec {
@@ -258,6 +259,7 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
         nameidata_dentry_off: nd_dentry_off,
         nameidata_flags_off: nd.flags_off.unwrap(),
         dentry_parent_off: dentry.parent_off.unwrap(),
+        nameidata_path_off: nd.path_off.unwrap(),
     })
 }
 
@@ -343,6 +345,7 @@ mod tests {
                 nameidata_dentry_off: 0x10 + 8,
                 nameidata_flags_off: 0x38,
                 dentry_parent_off: 0x20,
+                nameidata_path_off: 0x10,
             }
         );
     }

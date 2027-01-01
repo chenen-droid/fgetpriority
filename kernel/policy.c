@@ -652,13 +652,21 @@ static int fgp_cmd_set_layout(struct sk_buff *skb, struct genl_info *info)
 {
 	const struct nlattr *attr;
 	struct fgp_layout layout;
+	unsigned int len;
 
 	if (fgp_genl_version_ok(info))
 		return -EPROTONOSUPPORT;
 	attr = info->attrs[FGP_ATTR_LAYOUT];
-	if (!attr || nla_len(attr) != sizeof(layout))
+	if (!attr)
 		return -EINVAL;
-	memcpy(&layout, nla_data(attr), sizeof(layout));
+	len = nla_len(attr);
+	if (len < FGP_LAYOUT_V1_BYTES || len > sizeof(layout))
+		return -EINVAL;
+	memset(&layout, 0, sizeof(layout));
+	memcpy(&layout, nla_data(attr), len);
+	/* Version 2 and later carry the appended fields; reject truncation. */
+	if (layout.version > 1u && len < sizeof(layout))
+		return -EINVAL;
 	return fgp_zwc_set_layout(&layout);
 }
 
