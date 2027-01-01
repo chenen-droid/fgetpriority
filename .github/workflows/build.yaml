@@ -4,7 +4,10 @@ on:
   push:
     branches: [ master ]
     paths:
-      - 'module/module.prop'
+      - 'module/**'
+      - 'kernel/**'
+      - 'userspace/**'
+      - '.github/workflows/build.yaml'
 
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
@@ -17,10 +20,92 @@ on:
 
   pull_request:
 
+# Normal builds cancel older runs of the same ref. Release runs are serialized
+# and never cancelled, so concurrent manual releases cannot race on the
+# `updates` branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true') && 'release' || 'build' }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true') }}
+
 jobs:
+  validate:
+    name: Validate metadata, scripts and tests
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.event.head_commit.message, '[skip ci]') }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate release metadata and shell scripts
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version=//p' module/module.prop | head -n1 | tr -d '\r')
+          VERSION_CODE=$(sed -n 's/^versionCode=//p' module/module.prop | head -n1 | tr -d '\r')
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid module.prop version: $VERSION" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$VERSION_CODE" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "invalid module.prop versionCode: $VERSION_CODE" >&2
+            exit 1
+          fi
+          test -f release-notes.md
+          notes_header=$(head -n 1 release-notes.md | tr -d '\r')
+          if [ "$notes_header" != "## ${VERSION}" ]; then
+            echo "release-notes.md header '$notes_header' does not match ${VERSION}" >&2
+            exit 1
+          fi
+          for script in module/*.sh; do
+            sh -n "$script"
+          done
+          shellcheck -s sh -S warning module/*.sh
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Guard release tag and versionCode
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          remote_tags=$(git ls-remote --tags origin)
+          if printf '%s\n' "$remote_tags" | awk -v ref="refs/tags/${VERSION}" '$2 == ref || $2 == ref "^{}" { found = 1 } END { exit !found }'; then
+            echo "release tag ${VERSION} already exists" >&2
+            exit 1
+          fi
+          latest_tag=$(git for-each-ref --sort=-v:refname --count=1 --format='%(refname:short)' 'refs/tags/v*')
+          if [ -n "$latest_tag" ]; then
+            latest_code=$(git show "${latest_tag}:module/module.prop" | sed -n 's/^versionCode=//p' | head -n1 | tr -d '\r')
+            case "$latest_code" in
+              ''|*[!0-9]*)
+                echo "cannot read versionCode from ${latest_tag}" >&2
+                exit 1
+                ;;
+            esac
+            if [ "$VERSION_CODE" -le "$latest_code" ]; then
+              echo "versionCode ${VERSION_CODE} must be greater than ${latest_tag} (${latest_code})" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Run userspace tests
+        run: cargo test --locked --manifest-path userspace/Cargo.toml
+
   build:
     name: 'Build module by using DDK'
     runs-on: ubuntu-latest
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
@@ -74,29 +159,6 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 0
 
-      - name: Validate release metadata and shell scripts
-        run: |
-          set -euo pipefail
-          VERSION=$(grep '^version=' module/module.prop | cut -f2 -d= | tr -d '\r')
-          VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
-          case "$VERSION" in v[0-9]*) ;; *)
-            echo "invalid module.prop version: $VERSION" >&2
-            exit 1
-          ;; esac
-          case "$VERSION_CODE" in ''|0|*[!0-9]*)
-            echo "invalid module.prop versionCode: $VERSION_CODE" >&2
-            exit 1
-          ;; esac
-          test -f release-notes.md
-          notes_header=$(head -n 1 release-notes.md | tr -d '\r')
-          if [ "$notes_header" != "## ${VERSION}" ]; then
-            echo "release-notes.md header '$notes_header' does not match ${VERSION}" >&2
-            exit 1
-          fi
-          for script in module/*.sh; do
-            sh -n "$script"
-          done
-
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -116,9 +178,6 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Run userspace tests
-        run: cargo test --locked --manifest-path userspace/Cargo.toml
-
       - name: Build fgp-sync
         run: |
             set -euo pipefail
@@ -131,43 +190,33 @@ jobs:
       - name: Create module ZIP
         id: zip
         run: |
+            set -euo pipefail
             cd module/
-            VERSION=$(grep version= module.prop | cut -f2 -d=)
-            echo VERSION=$VERSION >> $GITHUB_OUTPUT
-            zip -r fgetpriority_$VERSION.zip *
+            VERSION=$(sed -n 's/^version=//p' module.prop | head -n1 | tr -d '\r')
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            # shellcheck disable=SC2035
+            zip -r "fgetpriority_${VERSION}.zip" *
 
       - name: Upload module ZIP
         uses: actions/upload-artifact@v7
         with:
           archive: false
-          name: fgetpriority_${{ steps.zip.outputs.VERSION }}
-          path: module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
+          name: fgetpriority_${{ steps.zip.outputs.version }}
+          path: module/fgetpriority_${{ steps.zip.outputs.version }}.zip
           if-no-files-found: error
 
       - name: Create changelog
         run: |
             set -euo pipefail
-            VERSION="${{ steps.zip.outputs.VERSION }}"
-            if [ -f release-notes.md ]; then
-              cp release-notes.md module/changelog.md
-            else
-              PREV_TAG=$(git describe --tags --abbrev=0 --exclude="${VERSION}" HEAD^ 2>/dev/null || true)
-              RANGE="${PREV_TAG:+${PREV_TAG}..}HEAD"
-              {
-                echo "## ${VERSION}"
-                echo
-                git log --no-merges --invert-grep --grep='^chore(release): ' \
-                      --pretty=format:'- %s' "$RANGE"
-                echo
-              } > module/changelog.md
-            fi
+            cp release-notes.md module/changelog.md
             cat module/changelog.md
 
       - name: Create update.json
+        env:
+          VERSION: ${{ steps.zip.outputs.version }}
         run: |
             set -euo pipefail
-            VERSION="${{ steps.zip.outputs.VERSION }}"
-            VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
+            VERSION_CODE=$(sed -n 's/^versionCode=//p' module/module.prop | head -n1 | tr -d '\r')
             ZIP="fgetpriority_${VERSION}.zip"
             cat > module/update.json <<EOF
             {
@@ -180,35 +229,72 @@ jobs:
             cat module/update.json
 
       - name: Verify module package
+        env:
+          VERSION: ${{ steps.zip.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.zip.outputs.VERSION }}"
-          VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
+          VERSION_CODE=$(sed -n 's/^versionCode=//p' module/module.prop | head -n1 | tr -d '\r')
           ZIP="module/fgetpriority_${VERSION}.zip"
           test -s "$ZIP"
 
           entries=$(unzip -Z1 "$ZIP")
-          printf '%s\n' "$entries" | grep -qx 'module.prop'
-          printf '%s\n' "$entries" | grep -qx 'service.sh'
-          printf '%s\n' "$entries" | grep -qx 'customize.sh'
-          printf '%s\n' "$entries" | grep -qx 'bin/fgp-sync'
-          test "$(printf '%s\n' "$entries" | grep -c '^ko/[^/]*_arm64_fgetpriority\.ko$')" -eq 8
-          if printf '%s\n' "$entries" | grep -qE '(^/|(^|/)\.\.(/|$)|\\|(^|/)\.(/|$))'; then
+          for entry in module.prop service.sh customize.sh bin/fgp-sync; do
+            grep -qx "$entry" <<<"$entries"
+          done
+          expected_kmis="android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18"
+          expected_count=0
+          for kmi in $expected_kmis; do
+            grep -qx "ko/${kmi}_arm64_fgetpriority.ko" <<<"$entries" || {
+              echo "missing ko/${kmi}_arm64_fgetpriority.ko" >&2
+              exit 1
+            }
+            expected_count=$((expected_count + 1))
+          done
+          ko_entries=$(grep -c '^ko/[^/]*_arm64_fgetpriority\.ko$' <<<"$entries")
+          test "$ko_entries" -eq "$expected_count"
+          if grep -qE '(^/|(^|/)\.\.(/|$)|\\|(^|/)\.(/|$))' <<<"$entries"; then
             echo "archive contains an unsafe path" >&2
+            exit 1
+          fi
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          unzip -q "$ZIP" -d "$tmp"
+
+          check_no_cr() {
+            if [ "$(wc -c < "$1")" -ne "$(tr -d '\r' < "$1" | wc -c)" ]; then
+              echo "$2 contains CR characters" >&2
+              exit 1
+            fi
+          }
+          check_no_cr "$tmp/module.prop" "module.prop"
+          while IFS= read -r -d '' script; do
+            check_no_cr "$script" "shell script ${script#"$tmp/"}"
+          done < <(find "$tmp" -type f -name '*.sh' -print0)
+
+          sync_bin="$tmp/bin/fgp-sync"
+          test -s "$sync_bin"
+          elf_magic=$(od -An -tx1 -N4 "$sync_bin" | tr -d ' \n')
+          if [ "$elf_magic" != 7f454c46 ]; then
+            echo "bin/fgp-sync is not an ELF file (magic $elf_magic)" >&2
+            exit 1
+          fi
+          elf_machine=$(od -An -tx1 -j18 -N2 "$sync_bin" | tr -d ' \n')
+          if [ "$elf_machine" != b700 ]; then
+            echo "bin/fgp-sync is not AArch64 (e_machine $elf_machine)" >&2
             exit 1
           fi
 
           mod_prop=$(unzip -p "$ZIP" module.prop | tr -d '\r')
           for key in id name version versionCode author description; do
-            printf '%s\n' "$mod_prop" | grep -q "^${key}=" || {
+            grep -q "^${key}=" <<<"$mod_prop" || {
               echo "module.prop in zip is missing ${key}" >&2
               exit 1
             }
           done
-          printf '%s\n' "$mod_prop" | grep -qx 'id=fgetpriority-next'
-          printf '%s\n' "$mod_prop" | grep -qx "version=${VERSION}"
-          printf '%s\n' "$mod_prop" | grep -qx "versionCode=${VERSION_CODE}"
-          test "$(unzip -p "$ZIP" bin/fgp-sync | wc -c)" -gt 0
+          grep -qx 'id=fgetpriority-next' <<<"$mod_prop"
+          grep -qx "version=${VERSION}" <<<"$mod_prop"
+          grep -qx "versionCode=${VERSION_CODE}" <<<"$mod_prop"
 
           grep -Fq "\"version\": \"${VERSION}\"" module/update.json
           grep -Fq "\"versionCode\": ${VERSION_CODE}," module/update.json
@@ -221,11 +307,11 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          name: ${{ steps.zip.outputs.VERSION }}
-          tag_name: ${{ steps.zip.outputs.VERSION }}
+          name: ${{ steps.zip.outputs.version }}
+          tag_name: ${{ steps.zip.outputs.version }}
           body_path: module/changelog.md
           files: |
-            module/fgetpriority_${{ steps.zip.outputs.VERSION }}.zip
+            module/fgetpriority_${{ steps.zip.outputs.version }}.zip
 
       # Keep the release assets to the module ZIP only; the KernelSU update
       # feed lives on the generated `updates` branch (served via raw GitHub).
@@ -233,6 +319,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true' && github.ref == 'refs/heads/master'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.zip.outputs.version }}
         run: |
             set -euo pipefail
             FEED_DIR=$(mktemp -d)
@@ -242,5 +329,5 @@ jobs:
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add update.json changelog.md
-            git commit -q -m "chore(feed): ${{ steps.zip.outputs.VERSION }}"
+            git commit -q -m "chore(feed): ${VERSION}"
             git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/updates
