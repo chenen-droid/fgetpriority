@@ -195,7 +195,14 @@ void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 			return;
 		app = new_off % FGP_APP_SPAN;
 		fgp_ti_set_tag_group(current, app + 1u, true);
+		return;
 	}
+
+	/*
+	 * Dropping to a non-app identity (e.g. fsuid back to 0) must not leave
+	 * an inherited birth tag behind.
+	 */
+	fgp_ti_set_tag_group(current, 0, true);
 }
 
 void fgp_tag_prime(void)

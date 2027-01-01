@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Parent directory metadata guard for /data/app and /data/user/0.
+ * Parent directory metadata guard for /data/app, /data/user/0 and
+ * /data/user_de/0.
  *
  * A hidden package still owns a directory under these parents, so the
  * directory metadata (st_nlink, st_size, st_blocks) reveals how many entries
@@ -48,7 +49,7 @@ struct fgp_stat_target {
 	unsigned int kind;
 };
 
-#define FGP_STAT_MAX_TARGETS 3
+#define FGP_STAT_MAX_TARGETS 4
 static struct fgp_stat_target fgp_stat_targets[FGP_STAT_MAX_TARGETS];
 static unsigned int fgp_stat_target_count;
 static fgp_getattr_t fgp_stat_fallback_getattr;
@@ -90,6 +91,7 @@ static void fgp_stat_adjust(struct fgp_stat_target *target,
 {
 	unsigned int app_hidden = 0, data_hidden = 0, hidden;
 	unsigned int entries, visible;
+	u64 blksz, unit;
 	int caller;
 
 	if (stat->nlink <= 2)
@@ -110,17 +112,41 @@ static void fgp_stat_adjust(struct fgp_stat_target *target,
 	visible = entries - hidden;
 	stat->nlink -= hidden;
 
-	/* Scale proportionally; keep the size/entries ratio unchanged. */
-	if (stat->size > 0)
-		stat->size = (loff_t)fgp_stat_scale_u64((u64)stat->size,
-						       visible, entries);
-	if (stat->blocks > 0) {
-		u64 blocks = fgp_stat_scale_u64((u64)stat->blocks, visible,
-						entries);
+	/*
+	 * Keep size and blocks aligned to the file system allocation unit:
+	 * directories on ext4/f2fs report block-multiple sizes and st_blocks
+	 * in 512-byte sectors, so an unaligned scaled value would itself be
+	 * suspicious.  Fall back to the fs block size when blksize is odd.
+	 */
+	blksz = stat->blksize;
+	if (blksz < 512 || (blksz & 511))
+		blksz = 4096;
+	unit = div_u64(blksz, 512);
 
-		if (visible && !blocks)
-			blocks = 1;
-		stat->blocks = (blkcnt_t)blocks;
+	if (stat->size > 0) {
+		u64 size = (u64)stat->size;
+
+		if (size >= blksz && size % blksz == 0) {
+			u64 size_units =
+				fgp_stat_scale_u64(size / blksz, visible, entries);
+
+			if (visible && !size_units)
+				size_units = 1;
+			stat->size = (loff_t)(size_units * blksz);
+		} else {
+			stat->size = (loff_t)fgp_stat_scale_u64(size, visible,
+							       entries);
+		}
+	}
+	if (stat->blocks > 0) {
+		u64 orig_fs_blocks =
+			div_u64((u64)stat->blocks + unit / 2, unit);
+		u64 scaled_fs = fgp_stat_scale_u64(orig_fs_blocks, visible,
+						   entries);
+
+		if (visible && !scaled_fs)
+			scaled_fs = 1;
+		stat->blocks = (blkcnt_t)(scaled_fs * unit);
 	}
 }
 
@@ -225,6 +251,8 @@ int fgp_stat_init(void)
 	if (!fgp_stat_add_target("/data/user/0", FGP_STAT_KIND_DATA))
 		ret = 0;
 	if (!fgp_stat_add_target("/data/data", FGP_STAT_KIND_DATA))
+		ret = 0;
+	if (!fgp_stat_add_target("/data/user_de/0", FGP_STAT_KIND_DATA))
 		ret = 0;
 	if (ret)
 		pr_warn("stat: no parent directory guarded\n");

@@ -146,13 +146,23 @@ static __always_inline int getpriority_cmdline_appid(void)
 	return (int)fgp_policy_appid_by_name(buf, (unsigned int)i);
 }
 
+/*
+ * Birth-identity tags only matter for isolated processes: a normal app or
+ * system/root process has an authoritative UID.  Consulting a stale tag for
+ * a root or privileged process forked from an app would make it look like
+ * that app to the policy and path guards.
+ */
 static __always_inline int getpriority_caller_appid(int caller_uid)
 {
-	unsigned int tag;
-	int appid;
+	int appid = getpriority_normalize_appid(caller_uid);
+
+	if (appid < MIN_ISOLATED_PROCESS_UID ||
+	    appid > MAX_ISOLATED_PROCESS_UID)
+		return appid;
 
 	if (fgp_tag_active()) {
-		tag = fgp_tag_current();
+		unsigned int tag = fgp_tag_current();
+
 		if (tag) {
 			unsigned int tagged = (unsigned int)MIN_APP_PROCESS_UID +
 					      tag - 1u;
@@ -162,10 +172,7 @@ static __always_inline int getpriority_caller_appid(int caller_uid)
 				return (int)tagged;
 		}
 	}
-
-	appid = getpriority_normalize_appid(caller_uid);
-	if (appid >= MIN_ISOLATED_PROCESS_UID &&
-	    appid <= MAX_ISOLATED_PROCESS_UID) {
+	{
 		int owner = getpriority_isolated_owner_appid();
 
 		if (!owner) {
