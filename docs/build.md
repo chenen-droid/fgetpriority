@@ -239,7 +239,7 @@ void __cfi_check(unsigned long long id, void *ptr, void *diag)
 - **结构体布局**：偏移由 userspace 经 BTF（`/sys/kernel/btf/vmlinux`）下发。编译时 `FGP_ZWC_RANDSTRUCT` 按目标内核 `CONFIG_RANDSTRUCT` / `CONFIG_RANDSTRUCT_FULL` / `CONFIG_RANDSTRUCT_PERFORMANCE` / `CONFIG_GCC_PLUGIN_RANDSTRUCT*` 判定：
   - 为 0（4.19 / 5.4 及未开 randstruct 的 GKI）时，缺 BTF 也能用编译期天然布局（`nd_dentry=8`、`nd_flags=56`、`d_parent=24`、`nd_path=0`，4.19–6.18 的 `nameidata`/`dentry` 前缀一致），`openat2 LOOKUP_IN_ROOT` 与相对路径基路径检查都生效；
   - 为 1 时不猜偏移，必须由 userspace 下发 BTF 才标记布局就绪，否则只有绝对路径检查（`⚠️零宽`）。
-  - **布局协议版本 2**：`struct fgp_layout` 尾部追加 `nameidata_path_off`（20 字节）；内核同时接受旧 userspace 的 16 字节 version 1（此时 `nd_path` 不可用，相对路径回退旧 dentry 快照）。新 userspace 先发 20 字节，被旧内核 `-EINVAL`/不支持拒绝时自动回退重发 16 字节。
+  - **布局协议版本 2**：`struct fgp_layout` 尾部追加 `nameidata_path_off`（20 字节）；内核同时接受旧 userspace 的 16 字节 version 1（此时 `nd_path` 不可用，相对路径回退旧 dentry 快照）。新 userspace 先发 20 字节，被旧内核 `-EINVAL`/不支持拒绝时自动回退重发 16 字节。三个核心偏移相同时，同开机周期内 v1/v2 混配互发不会 `-EBUSY`：v1 到达保留已装 `nd_path`，v2 到达可升级已装的 v1。
   - **构建配置里的 randstruct 必须和真机一致**（方案 B/C 用的是目标源码/defconfig，通常自动一致；手工加兼容头时别误开/误关）。
 - **raw 挂钩不再自补丁**（v0.0.15）：init 时把 `link_path_walk` 解析进 `fgp_zwc_link_path_walk_fn`，经 `__nocfi` 指针调用，解决模块与内核镜像距离超过 ±128MB 时原来递归自补丁失败的问题。`__nocfi` 在 `kernel.h` 已有 `#ifndef` 兜底，4.19/5.4 头文件没有也能编。
 - **调用点扫描**：遍历 `fgp_zwc_callers`（`path_lookupat`、`path_parentat`、`path_openat`、`filename_lookup`、`filename_parentat`、`__filename_parentat`、`do_filp_open`、`do_tmpfile`、`do_o_path` 及各自 `.cold`）里目标为 `link_path_walk` 或 CFI jump table 入口的 BL/B。依赖 kallsyms 能看到这些符号（`CONFIG_KALLSYMS_ALL=y` 仍必须；static/LTO 符号由仓库自带 kallsyms walker 找）。老内核缺某个函数名返回 `-ENOENT` 会跳过；一个调用点都没有才退 kprobe。
