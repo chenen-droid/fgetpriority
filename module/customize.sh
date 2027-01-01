@@ -44,18 +44,21 @@ if [ -z "$KMI" ]; then
     esac
   fi
 fi
+_multi_cands=""
 if [ -z "$KMI" ]; then
-  # Last resort: match the kernel version alone, and say so when more than one KMI matches it.
+  # Last resort: match the kernel version alone. If several KMIs share this
+  # version, do not guess: keep the closest build as .ko.try for manual choice.
   _ver="$(uname -r | grep -oE '^[0-9]+\.[0-9]+' | head -n1)"
   _cands=""
   for _c in $(ls "$MODPATH/ko" 2>/dev/null | sed 's/_arm64_fgetpriority\.ko$//' | sort -u); do
     [ "${_c#*-}" = "$_ver" ] && _cands="$_cands $_c"
   done
   _cands="${_cands# }"
-  if [ -n "$_cands" ]; then
-    [ "$(echo "$_cands" | wc -w)" -gt 1 ] && ui_print "! $(uname -r) fits $_cands; taking the first"
-    KMI="${_cands%% *}"
-  fi
+  case "$_cands" in
+    '') ;;
+    *' '*) _multi_cands="$_cands" ;;
+    *) KMI="$_cands" ;;
+  esac
 fi
 
 SRC=""
@@ -77,11 +80,19 @@ else
     cp -f "$_f" "$MODPATH/ko/fgetpriority.ko.try"
     break
   done
-  ui_print "! No ko for $(uname -r) (KMI ${KMI:-unknown}). ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
-  ui_print "! A build for another KMI will not load, and forcing it in can crash or bootloop the"
-  ui_print "! device. Build your own (docs/build.md) and report the device, its KMI and uname -r."
-  ui_print "! To try the closest build anyway, unsupported and at your own risk:"
-  ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
+  if [ -n "$_multi_cands" ]; then
+    ui_print "! $(uname -r) matches multiple KMI builds: $_multi_cands"
+    ui_print "! KernelSU did not report a definite KMI, so no KMI was chosen automatically."
+    ui_print "! Confirm the right build and rename the copy manually (see docs/build.md):"
+    ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
+    ui_print "! ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
+  else
+    ui_print "! No ko for $(uname -r) (KMI ${KMI:-unknown}). ko/ has: $(ls "$MODPATH/ko" | tr '\n' ' ')"
+    ui_print "! A build for another KMI will not load, and forcing it in can crash or bootloop the"
+    ui_print "! device. Build your own (docs/build.md) and report the device, its KMI and uname -r."
+    ui_print "! To try the closest build anyway, unsupported and at your own risk:"
+    ui_print "!   su -c 'mv $MODPATH/ko/fgetpriority.ko.try $MODPATH/ko/fgetpriority.ko && reboot'"
+  fi
 fi
 
 # Record what was installed so service.sh/Action can verify the ko later and

@@ -11,6 +11,22 @@ fgp_kernel_alive() {
 	"$SYNC" --status-brief 2>/dev/null | grep -q '^kernel_available=1$'
 }
 
+# Print a single validated non-zero kallsyms address, or nothing.
+# Runs in a subshell so helper variables never leak into the loader logic.
+fgp_kallsyms_addr() (
+	_addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms 2>/dev/null | head -n 1 | awk '{print "0x"$1}')
+	case "$_addr" in
+		0x*)
+			_hex=${_addr#0x}
+			case "$_hex" in
+				''|*[!0-9a-fA-F]*) return 0 ;;
+			esac
+			case "$_hex" in
+				*[1-9a-fA-F]*) printf '%s\n' "$_addr" ;;
+			esac ;;
+	esac
+)
+
 . "$MODDIR/status.sh"
 fgp_active || exit 0
 
@@ -67,25 +83,37 @@ else
 		fgp_publish_kernel_error ko_mismatch
 		exit 1
 	fi
-	kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
+	kptr_set=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null)
+	case "$kptr_set" in
+		0|1|2) ;;
+		*) kptr_set= ;;
+	esac
 	echo 1 > /proc/sys/kernel/kptr_restrict
-	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms | awk '{print "0x"$1}')
-	echo "$kptr_set" > /proc/sys/kernel/kptr_restrict
+	addr=$(fgp_kallsyms_addr)
+	[ -n "$kptr_set" ] && echo "$kptr_set" > /proc/sys/kernel/kptr_restrict
 
-	ins_out=$(insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+	if [ -n "$addr" ]; then
+		ins_out=$(insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+	else
+		ins_out=$(insmod "$KO" 2>&1)
+	fi
 	ins_rc=$?
 	ks_out=
 	ks_rc=0
 	if [ "$ins_rc" -ne 0 ]; then
 		if command -v ksud >/dev/null 2>&1; then
-			ks_out=$(ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+			if [ -n "$addr" ]; then
+				ks_out=$(ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
+			else
+				ks_out=$(ksud insmod "$KO" 2>&1)
+			fi
 			ks_rc=$?
 		else
 			ks_out="ksud not found"
 			ks_rc=127
 		fi
 		if [ "$ks_rc" -ne 0 ]; then
-			fgp_write_load_error "load" "$ks_rc" "insmod rc=$ins_rc: $ins_out
+			fgp_write_load_error "load" "$ins_rc" "insmod rc=$ins_rc: $ins_out
 ksud insmod rc=$ks_rc: $ks_out"
 			# The module hides itself from lsmod, and updating the module
 			# directory removes $MARKER, so another load in the same boot

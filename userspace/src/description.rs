@@ -298,8 +298,9 @@ impl<'a> Publisher<'a> {
                     let mut cmd = Command::new("/system/bin/sh");
                     cmd.arg(self.dir.join("status.sh"));
                     if inactive {
-                        cmd.arg("--restore");
+                        cmd.arg("--restore-prop");
                     } else {
+                        cmd.arg("--write-prop");
                         cmd.arg(card.render(self.zh, false));
                     }
                     cmd

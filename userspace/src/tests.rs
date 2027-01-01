@@ -1362,6 +1362,7 @@ fn legacy_card_preserves_metadata_and_respects_disable_and_remove() {
     let publish = |description: &str| {
         std::process::Command::new("sh")
             .arg(&helper)
+            .arg("--write-prop")
             .arg(description)
             .status()
             .unwrap()
@@ -1401,7 +1402,16 @@ fn legacy_card_normalizes_line_endings_and_restores_only_its_description() {
     let publish = |value: &str| {
         assert!(std::process::Command::new("sh")
             .arg(&helper)
+            .arg("--write-prop")
             .arg(value)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let restore = || {
+        assert!(std::process::Command::new("sh")
+            .arg(&helper)
+            .arg("--restore-prop")
             .status()
             .unwrap()
             .success());
@@ -1421,7 +1431,7 @@ fn legacy_card_normalizes_line_endings_and_restores_only_its_description() {
         assert_eq!(fs::read_to_string(&prop).unwrap(), shown);
         fs::write(&prop, shown.replace("first", "second")).unwrap();
         fs::write(fixture.0.join("disable"), "").unwrap();
-        publish("--restore");
+        restore();
         assert_eq!(
             fs::read_to_string(&prop).unwrap(),
             base.replace("first", "second")
@@ -1432,7 +1442,7 @@ fn legacy_card_normalizes_line_endings_and_restores_only_its_description() {
             shown.replace(card, "edited"),
         ] {
             fs::write(&prop, &changed).unwrap();
-            publish("--restore");
+            restore();
             assert_eq!(fs::read_to_string(&prop).unwrap(), changed);
         }
         fs::remove_file(&backup).unwrap();

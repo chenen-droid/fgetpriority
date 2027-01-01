@@ -191,12 +191,20 @@ fgp_ko_check() {
 }
 
 fgp_old_fget_found() {
-	[ -d /data/adb/modules/fgetpriority ] && return 0
-	[ -d /data/adb/modules_update/fgetpriority ] && return 0
+	for _fgp_d in /data/adb/modules/fgetpriority /data/adb/modules_update/fgetpriority; do
+		[ -d "$_fgp_d" ] || continue
+		if [ -e "$_fgp_d/disable" ] || [ -e "$_fgp_d/remove" ]; then
+			continue
+		fi
+		return 0
+	done
 	for _fgp_base in /data/adb/modules /data/adb/modules_update; do
 		[ -d "$_fgp_base" ] || continue
 		for _fgp_d in "$_fgp_base"/*; do
 			[ -d "$_fgp_d" ] || continue
+			if [ -e "$_fgp_d/disable" ] || [ -e "$_fgp_d/remove" ]; then
+				continue
+			fi
 			[ -f "$_fgp_d/module.prop" ] || continue
 			_fgp_id=$(sed -n 's/^id=//p' "$_fgp_d/module.prop" 2>/dev/null | tr -d '\r' | head -n 1)
 			[ "$_fgp_id" = fgetpriority ] && return 0
@@ -215,6 +223,9 @@ fgp_tosya_found() {
 		[ -d "$_fgp_base" ] || continue
 		for _fgp_d in "$_fgp_base"/*; do
 			[ -d "$_fgp_d" ] || continue
+			if [ -e "$_fgp_d/disable" ] || [ -e "$_fgp_d/remove" ]; then
+				continue
+			fi
 			case "${_fgp_d##*/}" in tosya|hma-uidfake) return 0 ;; esac
 			_fgp_id=$(sed -n 's/^id=//p' "$_fgp_d/module.prop" 2>/dev/null | tr -d '\r' | head -n 1)
 			[ "$_fgp_id" = tosya ] && return 0
@@ -224,7 +235,7 @@ fgp_tosya_found() {
 		done
 	done
 	[ -e /data/adb/service.d/.tosyacleanup.sh ] && return 0
-	grep -qi 'tosya' /proc/modules 2>/dev/null && return 0
+	grep -q '^tosya ' /proc/modules 2>/dev/null && return 0
 	return 1
 }
 
@@ -252,7 +263,7 @@ fgp_load_error_key() {
 			else
 				printf '%s\n' busy
 			fi ;;
-		*"Exec format error"*|*"Invalid module format"*|*"version magic"*|*"Unknown symbol"*|*"no symbol version"*|*"disagrees about version"*|*"os error 8)"*|*"os error 22)"*)
+		*"Exec format error"*|*"Invalid module format"*|*"version magic"*|*"Unknown symbol"*|*"no symbol version"*|*"disagrees about version"*|*"os error 8)"*)
 			printf '%s\n' abi_mismatch ;;
 		*"Operation not permitted"*|*"Permission denied"*|*"os error 1)"*|*"os error 13)"*)
 			printf '%s\n' permission ;;
@@ -292,7 +303,7 @@ fgp_diag_card() {
 		old_fget) _zh='检测到原版 fgetpriority 残留，卸载并完整重启'; _en='Old fgetpriority found; uninstall and full reboot' ;;
 		old_next) _zh='内核里已有旧版模块，需要完整重启'; _en='Old kernel module still loaded; full reboot required' ;;
 		tosya) _zh='检测到 Tosya 冲突，卸载后完整重启'; _en='Tosya conflict; uninstall it and full reboot' ;;
-		busy) _zh='内核模块被占用，加载失败'; _en='Kernel module busy; load failed' ;;
+		busy) _zh='内核模块被占用，加载失败（若装过内核内置 Tosya/SuSFS 集成版，也可能是 Tosya 冲突）'; _en='Kernel module busy; load failed (could also be a Tosya conflict with a kernel-built-in Tosya/SuSFS integration)' ;;
 		abi_mismatch) _zh='内核模块与当前内核不匹配（装错包或需重新编译）'; _en='Kernel module does not match this kernel' ;;
 		permission) _zh='没有加载内核模块的权限'; _en='No permission to load kernel module' ;;
 		load_failed) _zh='内核模块加载失败（点执行查看详情）'; _en='Kernel module failed to load (see Action)' ;;
@@ -323,7 +334,7 @@ fgp_diag_advice() {
 		tosya)
 			fgp_text '先卸载 Tosya 及其内核模块，完整重启后再用 fgetpriority。' 'Uninstall Tosya and its kernel module, do a full reboot, then install fgetpriority.' ;;
 		busy)
-			fgp_text '内核模块被占用；完整重启后重试，仍有同名模块时先清理残留。' 'The kernel module name is busy; do a full reboot and retry, cleaning up leftovers if needed.' ;;
+			fgp_text '内核模块被占用；完整重启后重试，仍有同名模块时先清理残留。若装过内核内置 Tosya/SuSFS 集成版，也可能是 Tosya 冲突。' 'The kernel module name is busy; do a full reboot and retry, cleaning up leftovers if needed. If a kernel-built-in Tosya/SuSFS integration is installed, it may also be a Tosya conflict.' ;;
 		abi_mismatch)
 			fgp_text 'ko 与当前内核不匹配（KMI/vermagic/符号不一致）；确认装的是对应当前内核的包，或按 docs/build.md 重新编译。' 'The ko does not match this kernel (KMI/vermagic/symbols). Install the package for this kernel or rebuild per docs/build.md.' ;;
 		permission)
@@ -357,11 +368,25 @@ fgp_publish_sync_error() {
 	fi
 }
 
-# The daemon only invokes this helper on the legacy file backend.
-case "$0" in
-	*/status.sh)
+# Explicit helper entry points for the legacy file backend. Sourced callers
+# never hit this block and never exit.
+case "${0##*/}" in
+	status.sh)
 		MODDIR=${0%/*}
-		[ "$#" = 1 ] && fgp_write_prop "$1"
-		exit $?
+		case "${1:-}" in
+			--write-prop)
+				[ "$#" = 2 ] || exit 2
+				fgp_write_prop "$2"
+				exit $?
+				;;
+			--restore-prop)
+				[ "$#" = 1 ] || exit 2
+				fgp_write_prop --restore
+				exit $?
+				;;
+			*)
+				exit 2
+				;;
+		esac
 		;;
 esac
