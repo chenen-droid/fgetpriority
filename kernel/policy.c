@@ -198,6 +198,7 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 					   struct fgp_names *names)
 {
 	struct fgp_stats *stats;
+	struct fgp_name_entry *entries = NULL;
 	unsigned char *flags_by_appid = NULL;
 	unsigned int i, callers = 0, idx = 0;
 
@@ -214,27 +215,24 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 	if (!stats)
 		return NULL;
 	if (names && names->count) {
-		struct fgp_name_entry *entries = fgp_names_entries(names);
-
+		entries = fgp_names_entries(names);
 		flags_by_appid = kvzalloc(FGP_APP_UID_SPAN, GFP_KERNEL);
-		if (!flags_by_appid) {
-			kvfree(stats);
-			return NULL;
-		}
-		for (i = 0; i < names->count; i++) {
-			const struct fgp_name_entry *ent = &entries[i];
-			unsigned int off;
-			unsigned char flags = 0;
+		if (flags_by_appid) {
+			for (i = 0; i < names->count; i++) {
+				const struct fgp_name_entry *ent = &entries[i];
+				unsigned int off;
+				unsigned char flags = 0;
 
-			if (ent->appid < FGP_APP_UID_MIN ||
-			    ent->appid > FGP_APP_UID_MAX)
-				continue;
-			off = ent->appid - FGP_APP_UID_MIN;
-			if (ent->flags & FGP_NAME_FLAG_APP_DIR)
-				flags |= FGP_STATS_HAS_APP;
-			if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
-				flags |= FGP_STATS_HAS_DATA;
-			flags_by_appid[off] |= flags;
+				if (ent->appid < FGP_APP_UID_MIN ||
+				    ent->appid > FGP_APP_UID_MAX)
+					continue;
+				off = ent->appid - FGP_APP_UID_MIN;
+				if (ent->flags & FGP_NAME_FLAG_APP_DIR)
+					flags |= FGP_STATS_HAS_APP;
+				if (ent->flags & FGP_NAME_FLAG_DATA_DIR)
+					flags |= FGP_STATS_HAS_DATA;
+				flags_by_appid[off] |= flags;
+			}
 		}
 	}
 	stats->count = callers;
@@ -254,9 +252,25 @@ static struct fgp_stats *fgp_stats_compute(struct fgp_policy *policy,
 		 * Pairs are unique per (caller, target), so a shared appId with
 		 * several package names is still counted at most once per caller.
 		 */
-		if (flags_by_appid &&
-		    target >= FGP_APP_UID_MIN && target <= FGP_APP_UID_MAX)
-			flags = flags_by_appid[target - FGP_APP_UID_MIN];
+		if (flags_by_appid) {
+			if (target >= FGP_APP_UID_MIN &&
+			    target <= FGP_APP_UID_MAX)
+				flags = flags_by_appid[target - FGP_APP_UID_MIN];
+		} else if (entries) {
+			unsigned int j;
+
+			for (j = 0; j < names->count; j++) {
+				if (entries[j].appid != target)
+					continue;
+				if (entries[j].flags & FGP_NAME_FLAG_APP_DIR)
+					flags |= FGP_STATS_HAS_APP;
+				if (entries[j].flags & FGP_NAME_FLAG_DATA_DIR)
+					flags |= FGP_STATS_HAS_DATA;
+				if (flags == (FGP_STATS_HAS_APP |
+					      FGP_STATS_HAS_DATA))
+					break;
+			}
+		}
 		if (flags & FGP_STATS_HAS_APP)
 			rec->app_hidden++;
 		if (flags & FGP_STATS_HAS_DATA)

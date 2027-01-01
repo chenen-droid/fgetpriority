@@ -130,7 +130,8 @@ static void fgp_stat_adjust(struct fgp_stat_target *target,
 			u64 size_units =
 				fgp_stat_scale_u64(size / blksz, visible, entries);
 
-			if (visible && !size_units)
+			/* A real directory never reports zero blocks. */
+			if (!size_units)
 				size_units = 1;
 			stat->size = (loff_t)(size_units * blksz);
 		} else {
@@ -144,7 +145,7 @@ static void fgp_stat_adjust(struct fgp_stat_target *target,
 		u64 scaled_fs = fgp_stat_scale_u64(orig_fs_blocks, visible,
 						   entries);
 
-		if (visible && !scaled_fs)
+		if (!scaled_fs)
 			scaled_fs = 1;
 		stat->blocks = (blkcnt_t)(scaled_fs * unit);
 	}

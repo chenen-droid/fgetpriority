@@ -239,6 +239,25 @@ static u64 fgp_zwc_layout_pack(const struct fgp_layout *layout)
 	       FGP_ZWC_LAYOUT_VALID;
 }
 
+#define FGP_ZWC_LAYOUT_N_BITS \
+	(FGP_ZWC_LAYOUT_N_MASK << FGP_ZWC_LAYOUT_N_SHIFT)
+#define FGP_ZWC_LAYOUT_CORE_MASK \
+	(FGP_ZWC_LAYOUT_D_MASK | (FGP_ZWC_LAYOUT_F_MASK << 11) | \
+	 (FGP_ZWC_LAYOUT_P_MASK << 22) | FGP_ZWC_LAYOUT_VALID)
+
+static void fgp_zwc_log_layout_word(u64 word)
+{
+	unsigned int path_code = (unsigned int)
+		((word >> FGP_ZWC_LAYOUT_N_SHIFT) & FGP_ZWC_LAYOUT_N_MASK);
+
+	pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u nd_path=%s%u)\n",
+		(unsigned int)(word & FGP_ZWC_LAYOUT_D_MASK),
+		(unsigned int)((word >> 11) & FGP_ZWC_LAYOUT_F_MASK),
+		(unsigned int)((word >> 22) & FGP_ZWC_LAYOUT_P_MASK),
+		path_code ? "" : "n/a ",
+		path_code ? path_code - 1u : 0u);
+}
+
 static int fgp_zwc_install_layout(const struct fgp_layout *layout,
 				  bool natural)
 {
@@ -248,20 +267,70 @@ static int fgp_zwc_install_layout(const struct fgp_layout *layout,
 
 	for (;;) {
 		if (old & FGP_ZWC_LAYOUT_VALID) {
-			if ((old & ~FGP_ZWC_LAYOUT_NATURAL) == base) {
+			bool old_natural =
+				(old & FGP_ZWC_LAYOUT_NATURAL) != 0;
+			u64 old_base = old & ~FGP_ZWC_LAYOUT_NATURAL;
+			u64 next = base;
+
+			if (old_base == base) {
 				/*
 				 * Same offsets.  A real BTF confirmation retires
 				 * the tentative natural marker so later conflicting
 				 * layouts are rejected.
 				 */
-				if (!natural && (old & FGP_ZWC_LAYOUT_NATURAL)) {
+				if (!natural && old_natural) {
 					if (cmpxchg(&fgp_zwc_layout_word, old,
-						    base) == old)
+						    base) == old) {
+						pr_info("zwc: BTF layout replaces natural preset\n");
 						return 0;
+					}
 					old = READ_ONCE(fgp_zwc_layout_word);
 					continue;
 				}
 				return 0;
+			}
+			if ((old_base & FGP_ZWC_LAYOUT_CORE_MASK) ==
+			    (base & FGP_ZWC_LAYOUT_CORE_MASK)) {
+				unsigned int old_path = (unsigned int)
+					((old_base >> FGP_ZWC_LAYOUT_N_SHIFT) &
+					 FGP_ZWC_LAYOUT_N_MASK);
+				unsigned int new_path = (unsigned int)
+					((base >> FGP_ZWC_LAYOUT_N_SHIFT) &
+					 FGP_ZWC_LAYOUT_N_MASK);
+
+				if (natural)
+					return -EBUSY;
+				if (old_natural) {
+					/*
+					 * Same core offsets; keep the confirmed
+					 * path offset when this BTF payload
+					 * predates version 2.
+					 */
+					if (!new_path)
+						next = (base &
+							~FGP_ZWC_LAYOUT_N_BITS) |
+						       (old &
+							FGP_ZWC_LAYOUT_N_BITS);
+				} else if (!new_path) {
+					/*
+					 * Legacy version 1 layout: keep the
+					 * path offset already installed by a
+					 * newer writer instead of downgrading.
+					 */
+					return 0;
+				} else if (old_path && old_path != new_path) {
+					/* Conflicting path offsets from BTF. */
+					return -EBUSY;
+				}
+				if (cmpxchg(&fgp_zwc_layout_word, old,
+					    next) == old) {
+					if (old_natural)
+						pr_info("zwc: BTF layout replaces natural preset\n");
+					fgp_zwc_log_layout_word(next);
+					return 0;
+				}
+				old = READ_ONCE(fgp_zwc_layout_word);
+				continue;
 			}
 			/*
 			 * The natural preset is only a guess from the module build
@@ -270,19 +339,13 @@ static int fgp_zwc_install_layout(const struct fgp_layout *layout,
 			 * preset.  Conflicting BTF layouts are rejected, and the
 			 * natural preset never overrides BTF.
 			 */
-			if (natural || !(old & FGP_ZWC_LAYOUT_NATURAL))
+			if (natural || !old_natural)
 				return -EBUSY;
 		}
 		if (cmpxchg(&fgp_zwc_layout_word, old, want) == old) {
 			if (old & FGP_ZWC_LAYOUT_VALID)
 				pr_info("zwc: BTF layout replaces natural preset\n");
-			pr_info("zwc: layout ready (nd_dentry=%u nd_flags=%u d_parent=%u nd_path=%s%u)\n",
-				layout->nameidata_dentry_off,
-				layout->nameidata_flags_off,
-				layout->dentry_parent_off,
-				layout->version >= 2u ? "" : "n/a ",
-				layout->version >= 2u ?
-					layout->nameidata_path_off : 0u);
+			fgp_zwc_log_layout_word(want);
 			return 0;
 		}
 		old = READ_ONCE(fgp_zwc_layout_word);
@@ -711,7 +774,8 @@ static noinline bool fgp_hide_push_dpath_base(const void *nd,
 {
 	const struct path *p = (const struct path *)((const char *)nd + path_off);
 	char *buf, *path;
-	unsigned int len;
+	uintptr_t start, end, addr;
+	unsigned int max_len, len;
 
 	buf = kmalloc(FGP_HIDE_DPATH_BYTES, GFP_ATOMIC);
 	if (!buf)
@@ -721,8 +785,16 @@ static noinline bool fgp_hide_push_dpath_base(const void *nd,
 		kfree(buf);
 		return false;
 	}
-	len = strnlen(path, FGP_HIDE_DPATH_BYTES);
-	if (!len || len >= FGP_HIDE_DPATH_BYTES) {
+	start = (uintptr_t)buf;
+	end = start + FGP_HIDE_DPATH_BYTES;
+	addr = (uintptr_t)path;
+	if (addr < start || addr >= end) {
+		kfree(buf);
+		return false;
+	}
+	max_len = (unsigned int)(end - addr);
+	len = strnlen(path, max_len);
+	if (!len || len >= max_len) {
 		kfree(buf);
 		return false;
 	}
