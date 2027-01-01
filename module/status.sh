@@ -372,7 +372,10 @@ fgp_publish_sync_error() {
 # never hit this block and never exit.
 case "${0##*/}" in
 	status.sh)
-		MODDIR=${0%/*}
+		case "$0" in
+			*/*) MODDIR=${0%/*} ;;
+			*) MODDIR=. ;;
+		esac
 		case "${1:-}" in
 			--write-prop)
 				[ "$#" = 2 ] || exit 2
