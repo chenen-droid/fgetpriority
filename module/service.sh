@@ -69,8 +69,8 @@ else
 	fi
 	kptr_set=$(cat /proc/sys/kernel/kptr_restrict)
 	echo 1 > /proc/sys/kernel/kptr_restrict
-	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms | awk {'print "0x"$1'})
-	echo $kptr_set > /proc/sys/kernel/kptr_restrict
+	addr=$(grep " kallsyms_lookup_name$" /proc/kallsyms | awk '{print "0x"$1}')
+	echo "$kptr_set" > /proc/sys/kernel/kptr_restrict
 
 	ins_out=$(insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)
 	ins_rc=$?

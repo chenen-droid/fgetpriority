@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
 
 export DDK_ROOT=/opt/ddk
 export CROSS_COMPILE=aarch64-linux-gnu-
@@ -8,8 +11,8 @@ export LLVM_IAS=1
 
 MODULE_DIR=$PWD/../module
 export KO_INSTALL_DIR=$MODULE_DIR/ko
-rm -rf $KO_INSTALL_DIR &>/dev/null || true
-mkdir $KO_INSTALL_DIR &>/dev/null || true
+rm -rf -- "$KO_INSTALL_DIR"
+mkdir -p "$KO_INSTALL_DIR"
 
 ORIGINAL_PATH=$PATH
 
@@ -24,8 +27,6 @@ KMI_CLANG=(
     android17-6.18:clang-r596125
 )
 
-set -e
-
 for pair in "${KMI_CLANG[@]}"
 do
     export KMI=${pair%:*}
@@ -35,13 +36,12 @@ do
 
     make -f Makefile.ddk clean
     make -f Makefile.ddk modules
-    cp fgetpriority.ko ${KO_INSTALL_DIR}/${KMI}_arm64_fgetpriority.ko
+    llvm-strip -d fgetpriority.ko
+    cp fgetpriority.ko "${KO_INSTALL_DIR}/${KMI}_arm64_fgetpriority.ko"
     make -f Makefile.ddk clean
 done
 
-cd $MODULE_DIR
-
-VERSION=$(grep version= module.prop | cut -f2 -d=)
-
-rm -f fgetpriority*.zip
-zip -r fgetpriority_$VERSION.zip *
+# This script only builds the prebuilt ko files. A complete installable zip
+# needs bin/fgp-sync and the module scripts from the matching official Release
+# (same commit/version); copy these ko files into that package instead.
+echo "Built ko files in $KO_INSTALL_DIR"

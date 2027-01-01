@@ -37,7 +37,7 @@ elif ! result=$("$MODDIR/bin/fgp-sync" --status-brief 2>/dev/null); then
 fi
 
 # These fields are data, never shell statements.
-daemon= pid= paused= kernel= gen= count= apps= pairs= updated= action= message= reason= zwc_mode= zwc_layout= kernel_version=
+daemon='' pid='' paused='' kernel='' gen='' count='' apps='' pairs='' updated='' action='' message='' reason='' zwc_mode='' zwc_layout='' kernel_version=''
 while IFS='=' read -r key value; do
 	case "$key" in
 		daemon_running) daemon=$value ;;

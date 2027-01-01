@@ -1,7 +1,6 @@
 CONFIG_NAME := FGETPRIORITY
 MODULE_NAME := fgetpriority
 obj-$(CONFIG_$(CONFIG_NAME)) += $(MODULE_NAME).o
-$(MODULE_NAME)-m := main.o
 
 export CONFIG_$(CONFIG_NAME)=m
 
@@ -11,6 +10,6 @@ $(info -- KDIR: $(KDIR))
 $(info -- MDIR: $(MDIR))
 
 modules:
-	make -C $(KDIR) M=$(MDIR) EXTRA_CFLAGS="-w" modules
+	make -C $(KDIR) M=$(MDIR) modules
 clean:
 	make -C $(KDIR) M=$(MDIR) clean

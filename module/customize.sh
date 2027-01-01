@@ -1,4 +1,5 @@
 #!/system/bin/sh
+# shellcheck disable=SC2034  # read by the module installer
 SKIPUNZIP=0
 
 # This file is adapted from the uidfake project
