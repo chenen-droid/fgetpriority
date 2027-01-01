@@ -74,6 +74,29 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 0
 
+      - name: Validate release metadata and shell scripts
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version=' module/module.prop | cut -f2 -d= | tr -d '\r')
+          VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
+          case "$VERSION" in v[0-9]*) ;; *)
+            echo "invalid module.prop version: $VERSION" >&2
+            exit 1
+          ;; esac
+          case "$VERSION_CODE" in ''|0|*[!0-9]*)
+            echo "invalid module.prop versionCode: $VERSION_CODE" >&2
+            exit 1
+          ;; esac
+          test -f release-notes.md
+          notes_header=$(head -n 1 release-notes.md | tr -d '\r')
+          if [ "$notes_header" != "## ${VERSION}" ]; then
+            echo "release-notes.md header '$notes_header' does not match ${VERSION}" >&2
+            exit 1
+          fi
+          for script in module/*.sh; do
+            sh -n "$script"
+          done
+
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
@@ -92,6 +115,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - name: Run userspace tests
+        run: cargo test --locked --manifest-path userspace/Cargo.toml
 
       - name: Build fgp-sync
         run: |
@@ -152,6 +178,40 @@ jobs:
             }
             EOF
             cat module/update.json
+
+      - name: Verify module package
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.zip.outputs.VERSION }}"
+          VERSION_CODE=$(grep '^versionCode=' module/module.prop | cut -f2 -d= | tr -d '\r')
+          ZIP="module/fgetpriority_${VERSION}.zip"
+          test -s "$ZIP"
+
+          entries=$(unzip -Z1 "$ZIP")
+          printf '%s\n' "$entries" | grep -qx 'module.prop'
+          printf '%s\n' "$entries" | grep -qx 'service.sh'
+          printf '%s\n' "$entries" | grep -qx 'customize.sh'
+          printf '%s\n' "$entries" | grep -qx 'bin/fgp-sync'
+          test "$(printf '%s\n' "$entries" | grep -c '^ko/[^/]*_arm64_fgetpriority\.ko$')" -eq 8
+          if printf '%s\n' "$entries" | grep -qE '(^/|(^|/)\.\.(/|$)|\\|(^|/)\.(/|$))'; then
+            echo "archive contains an unsafe path" >&2
+            exit 1
+          fi
+
+          mod_prop=$(unzip -p "$ZIP" module.prop | tr -d '\r')
+          for key in id name version versionCode author description; do
+            printf '%s\n' "$mod_prop" | grep -q "^${key}=" || {
+              echo "module.prop in zip is missing ${key}" >&2
+              exit 1
+            }
+          done
+          printf '%s\n' "$mod_prop" | grep -qx 'id=fgetpriority-next'
+          printf '%s\n' "$mod_prop" | grep -qx "version=${VERSION}"
+          printf '%s\n' "$mod_prop" | grep -qx "versionCode=${VERSION_CODE}"
+          test "$(unzip -p "$ZIP" bin/fgp-sync | wc -c)" -gt 0
+
+          grep -Fq "\"version\": \"${VERSION}\"" module/update.json
+          grep -Fq "\"versionCode\": ${VERSION_CODE}," module/update.json
 
       # Releases are manual-only: push/PR runs build and upload artifacts but
       # never publish. Dispatch this workflow from master with release=true
