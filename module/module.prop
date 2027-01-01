@@ -1,7 +1,7 @@
 id=fgetpriority-next
 name=fgetpriority-next
-version=v0.0.22
-versionCode=22
+version=v0.0.23
+versionCode=23
 author=xx, frknkrc44, chenen-droid
 description=HMA-OSS rule sync for fgetpriority. Reboot after installation.
 updateJson=https://raw.githubusercontent.com/chenen-droid/fgetpriority/updates/update.json
