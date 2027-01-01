@@ -7,13 +7,14 @@ use crate::guard::{Action, Guard, Observation, CONFIRM};
 use crate::netlink::{self, NameEntry, PolicyState};
 use crate::packages::{self, PackageDb};
 use crate::policy::Pair;
-use crate::state::{self, Paths, RequestCommand, Status};
+use crate::state::{self, NameSync, Paths, RequestCommand, Status};
 use crate::sync::{self, ResolveError};
 use crate::watch::{Wake, Watcher};
 use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -129,6 +130,8 @@ struct Backend<'a> {
         &'a crate::btf::Layout,
         &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
     )>,
+    #[cfg(test)]
+    watch_builds: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -146,6 +149,8 @@ pub(crate) fn run_loop_for_test(
             names: &|_| Ok(()),
             query: &|| Err(io::ErrorKind::Unsupported.into()),
             layout: None,
+            #[cfg(test)]
+            watch_builds: None,
         },
         stop,
         test_timings(PERIODIC),
@@ -170,6 +175,8 @@ pub(crate) fn run_loop_for_test_with_query(
             names: &|_| Ok(()),
             query: &query,
             layout: None,
+            #[cfg(test)]
+            watch_builds: None,
         },
         stop,
         test_timings(periodic),
@@ -286,11 +293,17 @@ struct SyncOutcome {
 #[derive(Default)]
 pub(crate) struct PackageCache {
     stamp: Option<config::FileStamp>,
-    db: Option<PackageDb>,
+    db: Option<Rc<RefCell<PackageDb>>>,
 }
 
 fn next_retry_delay(delay: Duration) -> Duration {
     delay.checked_mul(2).unwrap_or(RETRY_MAX).min(RETRY_MAX)
+}
+
+fn schedule_retry(now: Instant, retry_delay: &mut Duration) -> Instant {
+    let due = now + *retry_delay;
+    *retry_delay = next_retry_delay(*retry_delay);
+    due
 }
 
 struct NameTable {
@@ -298,6 +311,9 @@ struct NameTable {
     dirty: bool,
     retry_after: Option<Instant>,
     retry_delay: Duration,
+    blocked: Option<String>,
+    health: NameSync,
+    error: Option<String>,
 }
 
 impl Default for NameTable {
@@ -307,52 +323,88 @@ impl Default for NameTable {
             dirty: false,
             retry_after: None,
             retry_delay: RETRY,
+            blocked: None,
+            health: NameSync::Ok,
+            error: None,
         }
     }
 }
 
 impl NameTable {
-    fn sync(&mut self, backend: &Backend<'_>, names: &[NameEntry]) {
+    fn sync(&mut self, backend: &Backend<'_>, names: &[NameEntry]) -> NameSync {
         if self.desired != names {
             self.desired = names.to_vec();
             self.dirty = true;
         }
-        // Explicit sync points (config/package changes, startup) bypass the
-        // failure backoff so the new table is attempted immediately.
+        // Explicit sync points (config/package changes, startup, manual
+        // requests) clear a permanent block and bypass the failure backoff.
+        self.blocked = None;
         self.retry_after = None;
         self.retry_delay = RETRY;
-        self.flush(backend, Instant::now());
+        self.flush(backend, Instant::now())
     }
 
-    fn flush(&mut self, backend: &Backend<'_>, now: Instant) -> bool {
+    fn flush(&mut self, backend: &Backend<'_>, now: Instant) -> NameSync {
         if !self.dirty {
-            return true;
+            return self.health;
+        }
+        if self.blocked.is_some() {
+            return NameSync::Degraded;
         }
         if self.retry_after.is_some_and(|due| now < due) {
-            return false;
+            return NameSync::Degraded;
         }
-        if netlink::submit_names(&self.desired, backend.names) {
-            self.dirty = false;
-            self.retry_after = None;
-            self.retry_delay = RETRY;
-            true
-        } else {
-            self.retry_after = Some(now + self.retry_delay);
-            self.retry_delay = next_retry_delay(self.retry_delay);
-            false
+        match netlink::submit_names(&self.desired, backend.names) {
+            netlink::SubmitStatus::Ok => {
+                self.dirty = false;
+                self.retry_after = None;
+                self.retry_delay = RETRY;
+                self.health = NameSync::Ok;
+                self.error = None;
+            }
+            netlink::SubmitStatus::Unsupported => {
+                self.dirty = false;
+                self.retry_after = None;
+                self.retry_delay = RETRY;
+                self.health = NameSync::Unsupported;
+                self.error = None;
+            }
+            netlink::SubmitStatus::Permanent(message) => {
+                eprintln!("fgp-sync: name table sync blocked: {message}");
+                self.blocked = Some(message.clone());
+                self.retry_after = None;
+                self.health = NameSync::Degraded;
+                self.error = Some(message);
+            }
+            netlink::SubmitStatus::Retryable(message) => {
+                eprintln!("fgp-sync: name table sync failed, retrying: {message}");
+                self.retry_after = Some(now + self.retry_delay);
+                self.retry_delay = next_retry_delay(self.retry_delay);
+                self.health = NameSync::Degraded;
+                self.error = Some(message);
+            }
         }
+        self.health
     }
 
-    fn retry(&mut self, backend: &Backend<'_>, now: Instant) -> bool {
+    fn retry(&mut self, backend: &Backend<'_>, now: Instant) -> NameSync {
         self.flush(backend, now)
     }
 
     fn next_due(&self) -> Option<Instant> {
-        if self.dirty {
+        if self.dirty && self.blocked.is_none() {
             self.retry_after
         } else {
             None
         }
+    }
+
+    fn health(&self) -> NameSync {
+        self.health
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     fn clear_tables(&mut self, backend: &Backend<'_>) -> io::Result<()> {
@@ -368,6 +420,9 @@ struct LayoutRetry<'a> {
     pending: bool,
     retry_after: Option<Instant>,
     retry_delay: Duration,
+    blocked: Option<String>,
+    health: NameSync,
+    error: Option<String>,
 }
 
 impl<'a> LayoutRetry<'a> {
@@ -381,36 +436,71 @@ impl<'a> LayoutRetry<'a> {
             pending: true,
             retry_after: None,
             retry_delay: RETRY,
+            blocked: None,
+            health: NameSync::Ok,
+            error: None,
         }
     }
 
-    fn flush(&mut self, now: Instant) -> bool {
+    fn flush(&mut self, now: Instant) -> NameSync {
         if !self.pending {
-            return true;
+            return self.health;
+        }
+        if self.blocked.is_some() {
+            return NameSync::Degraded;
         }
         if self.retry_after.is_some_and(|due| now < due) {
-            return false;
+            return NameSync::Degraded;
         }
         let layout = self.layout;
         let push = self.push;
-        if netlink::submit_layout(layout, |layout| push(layout)) {
-            self.pending = false;
-            self.retry_after = None;
-            self.retry_delay = RETRY;
-            true
-        } else {
-            self.retry_after = Some(now + self.retry_delay);
-            self.retry_delay = next_retry_delay(self.retry_delay);
-            false
+        match netlink::submit_layout(layout, |layout| push(layout)) {
+            netlink::SubmitStatus::Ok => {
+                self.pending = false;
+                self.retry_after = None;
+                self.retry_delay = RETRY;
+                self.health = NameSync::Ok;
+                self.error = None;
+            }
+            netlink::SubmitStatus::Unsupported => {
+                self.pending = false;
+                self.retry_after = None;
+                self.retry_delay = RETRY;
+                self.health = NameSync::Unsupported;
+                self.error = None;
+            }
+            netlink::SubmitStatus::Permanent(message) => {
+                eprintln!("fgp-sync: kernel layout sync blocked: {message}");
+                self.blocked = Some(message.clone());
+                self.retry_after = None;
+                self.health = NameSync::Degraded;
+                self.error = Some(message);
+            }
+            netlink::SubmitStatus::Retryable(message) => {
+                eprintln!("fgp-sync: kernel layout sync failed, retrying: {message}");
+                self.retry_after = Some(now + self.retry_delay);
+                self.retry_delay = next_retry_delay(self.retry_delay);
+                self.health = NameSync::Degraded;
+                self.error = Some(message);
+            }
         }
+        self.health
     }
 
     fn next_due(&self) -> Option<Instant> {
-        if self.pending {
+        if self.pending && self.blocked.is_none() {
             self.retry_after
         } else {
             None
         }
+    }
+
+    fn health(&self) -> NameSync {
+        self.health
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -434,62 +524,79 @@ fn retry_deadline(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> Option
     due
 }
 
+fn combined_name_sync(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> NameSync {
+    let names_health = names.health();
+    let layout_health = layout.map_or(NameSync::Ok, LayoutRetry::health);
+    if names_health == NameSync::Degraded || layout_health == NameSync::Degraded {
+        NameSync::Degraded
+    } else if names_health == NameSync::Unsupported {
+        NameSync::Unsupported
+    } else {
+        NameSync::Ok
+    }
+}
+
+fn name_layout_failure(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> Option<String> {
+    let mut parts = Vec::new();
+    if names.health() == NameSync::Degraded {
+        parts.push(format!(
+            "name table sync failed: {}",
+            names.error().unwrap_or("unknown error")
+        ));
+    }
+    if let Some(layout) = layout {
+        if layout.health() == NameSync::Degraded {
+            parts.push(format!(
+                "layout sync failed: {}",
+                layout.error().unwrap_or("unknown error")
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn policy_failure_reply(
+    action: &str,
+    names: &NameTable,
+    layout: Option<&LayoutRetry<'_>>,
+) -> Option<String> {
+    name_layout_failure(names, layout).map(|detail| format!("policy {action} but {detail}"))
+}
+
+fn sync_reply(
+    action: &str,
+    message: &str,
+    names: &NameTable,
+    layout: Option<&LayoutRetry<'_>>,
+) -> (bool, String) {
+    match policy_failure_reply(action, names, layout) {
+        Some(failure) => (false, failure),
+        None => (true, message.to_string()),
+    }
+}
+
 impl PackageCache {
-    fn load_base(&mut self) -> Result<PackageDb, String> {
-        let stamp = config::file_stamp(Path::new(config::PACKAGES_LIST));
-        if let Some(current) = &stamp {
-            if self.stamp.as_ref() == Some(current) {
-                if let Some(db) = &self.db {
-                    return Ok(db.clone());
-                }
-            }
-        }
-        match packages::load_base() {
-            Ok(db) => {
-                self.stamp = stamp;
-                self.db = Some(db.clone());
-                Ok(db)
-            }
-            Err(e) => {
-                self.stamp = None;
-                self.db = None;
-                Err(e)
-            }
-        }
-    }
-
-    fn load_for_rules(&mut self, rules: &crate::hma::HmaRules) -> Result<PackageDb, String> {
-        let db = self.load_base()?;
-        if !rules.needs_system_flags(&db) || db.has_system_flags() {
-            return Ok(db);
-        }
-        let Some(cached) = self.db.as_mut() else {
-            return Err("package cache unavailable".to_string());
-        };
-        if !cached.load_system_flags() {
-            self.stamp = None;
-            self.db = None;
-            return Err("cannot load system package flags".to_string());
-        }
-        Ok(cached.clone())
-    }
-
-    pub(crate) fn load_with(
+    fn load_base_with(
         &mut self,
         stamp: Option<config::FileStamp>,
         load: impl FnOnce() -> Result<PackageDb, String>,
-    ) -> Result<PackageDb, String> {
+    ) -> Result<Rc<RefCell<PackageDb>>, String> {
         if let Some(current) = &stamp {
             if self.stamp.as_ref() == Some(current) {
                 if let Some(db) = &self.db {
-                    return Ok(db.clone());
+                    return Ok(Rc::clone(db));
                 }
             }
         }
         match load() {
             Ok(db) => {
+                let db = Rc::new(RefCell::new(db));
                 self.stamp = stamp;
-                self.db = Some(db.clone());
+                self.db = Some(Rc::clone(&db));
                 Ok(db)
             }
             Err(e) => {
@@ -498,6 +605,47 @@ impl PackageCache {
                 Err(e)
             }
         }
+    }
+
+    fn load_for_rules_with(
+        &mut self,
+        rules: &crate::hma::HmaRules,
+        stamp: Option<config::FileStamp>,
+        load: impl FnOnce() -> Result<PackageDb, String>,
+        load_system: impl FnOnce(&mut PackageDb) -> bool,
+    ) -> Result<Rc<RefCell<PackageDb>>, String> {
+        let db = self.load_base_with(stamp, load)?;
+        let needs_system = {
+            let guard = db.borrow();
+            rules.needs_system_flags(&guard) && !guard.has_system_flags()
+        };
+        if needs_system {
+            let mut guard = db.borrow_mut();
+            if !load_system(&mut guard) {
+                guard.invalidate_system_flags();
+                return Err("cannot load system package flags".to_string());
+            }
+        }
+        Ok(db)
+    }
+
+    pub(crate) fn load_for_rules(
+        &mut self,
+        rules: &crate::hma::HmaRules,
+    ) -> Result<Rc<RefCell<PackageDb>>, String> {
+        let stamp = config::file_stamp(Path::new(config::PACKAGES_LIST));
+        self.load_for_rules_with(rules, stamp, packages::load_base, |db| {
+            db.load_system_flags()
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_with(
+        &mut self,
+        stamp: Option<config::FileStamp>,
+        load: impl FnOnce() -> Result<PackageDb, String>,
+    ) -> Result<Rc<RefCell<PackageDb>>, String> {
+        self.load_base_with(stamp, load)
     }
 }
 
@@ -559,7 +707,7 @@ fn sync_confirmed(
         confirm,
     )?;
     // Name-only changes also matter when the pairs are unchanged.
-    names.sync(backend, info.as_ref().map_or(&[], |i| i.names.as_slice()));
+    let _ = names.sync(backend, info.as_ref().map_or(&[], |i| i.names.as_slice()));
     Ok(SyncOutcome {
         action,
         info,
@@ -644,24 +792,52 @@ fn take_requests(paths: &Paths) -> Vec<state::Request> {
     requests
 }
 
-fn save_status(paths: &Paths, status: &mut Status) {
-    status.stamp_now();
+fn save_status(paths: &Paths, status: &mut Status, stamp: bool) {
+    if stamp {
+        status.stamp_now();
+    }
+    if let Some(previous) = Status::read(paths) {
+        if previous.same_persistent(status) && (!stamp || previous.updated == status.updated) {
+            return;
+        }
+    }
     if let Err(e) = status.write(paths) {
         eprintln!("fgp-sync: cannot write status file: {e}");
     }
 }
 
-fn mark_paused(paths: &Paths, status: &mut Status) {
+fn refresh_name_sync(
+    paths: &Paths,
+    status: &mut Status,
+    names: &NameTable,
+    layout: Option<&LayoutRetry<'_>>,
+) {
+    let health = combined_name_sync(names, layout);
+    if status.name_sync != health {
+        status.name_sync = health;
+        save_status(paths, status, false);
+    }
+}
+
+fn mark_paused(paths: &Paths, status: &mut Status, stamp: bool) {
     set_status(
         paths,
         status,
         "paused",
         "policy cleared; management paused",
         true,
+        stamp,
     );
 }
 
-fn set_status(paths: &Paths, status: &mut Status, action: &str, message: &str, paused: bool) {
+fn set_status(
+    paths: &Paths,
+    status: &mut Status,
+    action: &str,
+    message: &str,
+    paused: bool,
+    stamp: bool,
+) {
     if action == "paused" {
         status.config_path.clear();
         status.config_missing = false;
@@ -671,7 +847,7 @@ fn set_status(paths: &Paths, status: &mut Status, action: &str, message: &str, p
     status.action = action.to_string();
     status.message = message.to_string();
     status.paused = paused;
-    save_status(paths, status);
+    save_status(paths, status, stamp);
 }
 
 fn write_reply(paths: &Paths, id: &str, ok: bool, message: &str) {
@@ -728,6 +904,8 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             names: &|names| client.borrow_mut().push_names(names),
             query: &|| client.borrow_mut().query_state(),
             layout: layout.as_ref().map(|layout| (layout, push_layout)),
+            #[cfg(test)]
+            watch_builds: None,
         },
         &STOP,
         Timings::default(),
@@ -767,6 +945,7 @@ fn run_loop(
     let mut last_stamp: Option<Stamp> = None;
     let mut pending_sync = !paused;
     let mut failed = false;
+    let mut retry_delay = timings.retry;
     let mut next_check = Instant::now();
     let mut idle_period = timings.periodic;
     let mut reply_after_sync: Vec<String> = Vec::new();
@@ -780,9 +959,10 @@ fn run_loop(
         pid: std::process::id(),
         paused,
         action: if paused { "paused" } else { "starting" }.to_string(),
+        name_sync: combined_name_sync(&names, layout_retry.as_ref()),
         ..Status::default()
     };
-    save_status(paths, &mut status);
+    save_status(paths, &mut status, false);
 
     while !stop.load(Ordering::SeqCst) {
         cleanup_old_results(paths);
@@ -795,17 +975,18 @@ fn run_loop(
                 RequestCommand::Clear => {
                     let mut ok = true;
                     let message;
+                    let reply_message;
                     match paths.set_paused() {
                         Err(e) => {
                             ok = false;
                             message = format!("cannot persist paused state: {e}");
-                            set_status(paths, &mut status, "error", &message, paused);
+                            reply_message = message.clone();
+                            set_status(paths, &mut status, "error", &message, paused, false);
                         }
                         Ok(()) => {
                             paused = true;
                             paused_cleared = false;
                             pending_sync = false;
-                            watcher = None;
                             guard = Guard::default();
                             for id in reply_after_sync.drain(..) {
                                 write_reply(paths, &id, false, "superseded by clear request");
@@ -814,6 +995,17 @@ fn run_loop(
                                 Ok(()) => {
                                     paused_cleared = true;
                                     message = "policy cleared; management paused".to_string();
+                                    reply_message = name_layout_failure(
+                                        &names,
+                                        layout_retry.as_ref(),
+                                    )
+                                    .map_or_else(
+                                        || message.clone(),
+                                        |detail| {
+                                            ok = false;
+                                            format!("policy cleared but {detail}")
+                                        },
+                                    );
                                     record_after_mutation(
                                         query,
                                         &mut query_supported,
@@ -821,7 +1013,18 @@ fn run_loop(
                                         &mut query_failures,
                                         &mut observed_uncertain,
                                     );
-                                    set_status(paths, &mut status, "paused", &message, true);
+                                    status.name_sync = combined_name_sync(
+                                        &names,
+                                        layout_retry.as_ref(),
+                                    );
+                                    set_status(
+                                        paths,
+                                        &mut status,
+                                        "paused",
+                                        &message,
+                                        true,
+                                        true,
+                                    );
                                 }
                                 Err(e) => {
                                     ok = false;
@@ -829,10 +1032,13 @@ fn run_loop(
                                     observed_uncertain = false;
                                     message =
                                         format!("management paused, but clearing failed: {e}");
-                                    set_status(paths, &mut status, "error", &message, true);
+                                    reply_message = message.clone();
+                                    set_status(paths, &mut status, "error", &message, true, false);
                                 }
                             }
-                            eprintln!("fgp-sync: {message}");
+                            failed = false;
+                            retry_delay = timings.retry;
+                            eprintln!("fgp-sync: {reply_message}");
                             next_check = Instant::now()
                                 + if paused_cleared {
                                     if observed_uncertain && query_supported {
@@ -845,16 +1051,16 @@ fn run_loop(
                                 };
                         }
                     }
-                    write_reply(paths, &request.id, ok, &message);
+                    write_reply(paths, &request.id, ok, &reply_message);
                 }
                 RequestCommand::Resume => match paths.clear_paused() {
                     Ok(()) => {
                         paused = false;
                         paused_cleared = true;
                         guard = Guard::default();
-                        watcher = None;
                         pending_sync = true;
                         failed = false;
+                        retry_delay = timings.retry;
                         next_check = Instant::now();
                         reply_after_sync.push(request.id.clone());
                         set_status(
@@ -863,12 +1069,13 @@ fn run_loop(
                             "resuming",
                             "manual resume requested",
                             false,
+                            false,
                         );
                     }
                     Err(e) => {
                         let message = format!("cannot clear paused state: {e}");
                         write_reply(paths, &request.id, false, &message);
-                        set_status(paths, &mut status, "error", &message, paused);
+                        set_status(paths, &mut status, "error", &message, paused, false);
                     }
                 },
                 RequestCommand::Once => {
@@ -882,6 +1089,7 @@ fn run_loop(
                     } else {
                         pending_sync = true;
                         failed = false;
+                        retry_delay = timings.retry;
                         next_check = Instant::now();
                         reply_after_sync.push(request.id.clone());
                     }
@@ -899,6 +1107,7 @@ fn run_loop(
                         Ok(()) => {
                             paused_cleared = true;
                             failed = false;
+                            retry_delay = timings.retry;
                             record_after_mutation(
                                 query,
                                 &mut query_supported,
@@ -913,17 +1122,19 @@ fn run_loop(
                                 } else {
                                     idle_period
                                 };
-                            mark_paused(paths, &mut status);
+                            status.name_sync =
+                                combined_name_sync(&names, layout_retry.as_ref());
+                            mark_paused(paths, &mut status, true);
                         }
                         Err(e) => {
                             failed = true;
                             observed = None;
                             observed_uncertain = false;
                             idle_period = timings.periodic;
-                            next_check = Instant::now() + timings.retry;
+                            next_check = schedule_retry(Instant::now(), &mut retry_delay);
                             let message = format!("clearing while paused failed: {e}");
                             eprintln!("fgp-sync: {message}");
-                            set_status(paths, &mut status, "error", &message, true);
+                            set_status(paths, &mut status, "error", &message, true, false);
                         }
                     }
                 } else if query_supported {
@@ -939,6 +1150,8 @@ fn run_loop(
                                             &mut query_failures,
                                             &mut observed_uncertain,
                                         );
+                                        failed = false;
+                                        retry_delay = timings.retry;
                                         idle_period = timings.periodic;
                                         next_check = Instant::now()
                                             + if observed_uncertain && query_supported {
@@ -946,16 +1159,18 @@ fn run_loop(
                                             } else {
                                                 idle_period
                                             };
-                                        mark_paused(paths, &mut status);
+                                        status.name_sync =
+                                            combined_name_sync(&names, layout_retry.as_ref());
+                                        mark_paused(paths, &mut status, true);
                                     }
                                     Err(e) => {
                                         observed = None;
                                         observed_uncertain = false;
                                         idle_period = timings.periodic;
-                                        next_check = Instant::now() + timings.retry;
+                                        next_check = schedule_retry(Instant::now(), &mut retry_delay);
                                         let message = format!("clearing while paused failed: {e}");
                                         eprintln!("fgp-sync: {message}");
-                                        set_status(paths, &mut status, "error", &message, true);
+                                        set_status(paths, &mut status, "error", &message, true, false);
                                     }
                                 }
                             } else {
@@ -963,7 +1178,7 @@ fn run_loop(
                                 observed_uncertain = false;
                                 query_failures = 0;
                                 if status.action == "error" {
-                                    mark_paused(paths, &mut status);
+                                    mark_paused(paths, &mut status, false);
                                 }
                                 idle_period = next_idle_period(
                                     idle_period,
@@ -995,9 +1210,14 @@ fn run_loop(
                                     match names.clear_tables(&backend) {
                                         Ok(()) => {
                                             failed = false;
+                                            retry_delay = timings.retry;
                                             observed_uncertain = true;
                                             if status.action == "error" {
-                                                mark_paused(paths, &mut status);
+                                                status.name_sync = combined_name_sync(
+                                                    &names,
+                                                    layout_retry.as_ref(),
+                                                );
+                                                mark_paused(paths, &mut status, true);
                                             }
                                             idle_period = next_idle_period(
                                                 idle_period,
@@ -1011,7 +1231,8 @@ fn run_loop(
                                             observed = None;
                                             observed_uncertain = false;
                                             idle_period = timings.periodic;
-                                            next_check = Instant::now() + timings.retry;
+                                            next_check =
+                                                schedule_retry(Instant::now(), &mut retry_delay);
                                             let message = format!(
                                                 "clearing while paused failed: {e}"
                                             );
@@ -1022,6 +1243,7 @@ fn run_loop(
                                                 "error",
                                                 &message,
                                                 true,
+                                                false,
                                             );
                                         }
                                     }
@@ -1036,8 +1258,11 @@ fn run_loop(
                     match names.clear_tables(&backend) {
                         Ok(()) => {
                             failed = false;
+                            retry_delay = timings.retry;
                             if status.action == "error" {
-                                mark_paused(paths, &mut status);
+                                status.name_sync =
+                                    combined_name_sync(&names, layout_retry.as_ref());
+                                mark_paused(paths, &mut status, true);
                             }
                             idle_period = next_idle_period(
                                 idle_period,
@@ -1051,22 +1276,24 @@ fn run_loop(
                             observed = None;
                             observed_uncertain = false;
                             idle_period = timings.periodic;
-                            next_check = Instant::now() + timings.retry;
+                            next_check = schedule_retry(Instant::now(), &mut retry_delay);
                             let message = format!("clearing while paused failed: {e}");
                             eprintln!("fgp-sync: {message}");
-                            set_status(paths, &mut status, "error", &message, true);
+                            set_status(paths, &mut status, "error", &message, true, false);
                         }
                     }
                 }
             }
-            display.update(Card::snapshot_with_version(
+            let now = Instant::now();
+            run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+            refresh_name_sync(paths, &mut status, &names, layout_retry.as_ref());
+            display.update(Card::snapshot_with_name_sync(
                 &status,
                 paused_cleared,
                 observed,
                 module_version,
+                status.name_sync,
             ));
-            let now = Instant::now();
-            run_retries(&mut names, layout_retry.as_mut(), &backend, now);
             let wake_at = retry_deadline(&names, layout_retry.as_ref())
                 .map_or(next_check, |due| due.min(next_check));
             let remaining = wake_at.saturating_duration_since(now);
@@ -1082,6 +1309,10 @@ fn run_loop(
                             eprintln!("fgp-sync: watch unavailable: {message}");
                         }
                         watcher = Some(w);
+                        #[cfg(test)]
+                        if let Some(builds) = backend.watch_builds {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                        }
                         watch_init_logged = false;
                     }
                     Err(e) => {
@@ -1110,6 +1341,7 @@ fn run_loop(
                     status.config_missing = config_missing;
                     last_stamp = Some(stamp);
                     failed = false;
+                    retry_delay = timings.retry;
                     pending_sync = false;
                     idle_period = timings.periodic;
                     next_check = Instant::now() + idle_period;
@@ -1164,21 +1396,26 @@ fn run_loop(
                             next_check = Instant::now() + timings.retry;
                         }
                     }
-                    set_status(paths, &mut status, name, &message, false);
+                    status.name_sync = combined_name_sync(&names, layout_retry.as_ref());
+                    let (reply_ok, reply_message) =
+                        sync_reply(name, &message, &names, layout_retry.as_ref());
+                    set_status(paths, &mut status, name, &message, false, mutated);
                     for id in reply_after_sync.drain(..) {
-                        write_reply(paths, &id, true, &message);
+                        write_reply(paths, &id, reply_ok, &reply_message);
                     }
                 }
                 Err(e) => {
                     failed = true;
                     pending_sync = false;
+                    last_stamp = Some(stamp);
                     idle_period = timings.periodic;
-                    next_check = Instant::now() + timings.retry;
+                    next_check = schedule_retry(Instant::now(), &mut retry_delay);
                     observed = None;
                     observed_uncertain = false;
                     let message = e.to_string();
                     eprintln!("fgp-sync: sync failed, retrying: {message}");
-                    set_status(paths, &mut status, "error", &message, false);
+                    status.name_sync = combined_name_sync(&names, layout_retry.as_ref());
+                    set_status(paths, &mut status, "error", &message, false, false);
                     for id in reply_after_sync.drain(..) {
                         write_reply(paths, &id, false, &message);
                     }
@@ -1190,8 +1427,16 @@ fn run_loop(
         }
 
         if Instant::now() >= next_check {
-            if failed || last_stamp.as_ref() != Some(&current_stamp(roots)) {
-                watcher = None;
+            let stamp_changed = last_stamp.as_ref() != Some(&current_stamp(roots));
+            if stamp_changed {
+                failed = false;
+                retry_delay = timings.retry;
+                pending_sync = true;
+                idle_period = timings.periodic;
+                next_check = Instant::now();
+                continue;
+            }
+            if failed {
                 pending_sync = true;
                 idle_period = timings.periodic;
                 continue;
@@ -1213,6 +1458,7 @@ fn run_loop(
                             observed_uncertain = false;
                             query_failures = 0;
                             failed = false;
+                            retry_delay = timings.retry;
                             // Keep checking quickly while waiting for the first
                             // HMA config to appear; otherwise back off while idle.
                             let max = if last_stamp
@@ -1236,6 +1482,7 @@ fn run_loop(
                                         &mut observed_uncertain,
                                     );
                                     failed = false;
+                                    retry_delay = timings.retry;
                                     idle_period = timings.periodic;
                                     next_check = Instant::now()
                                         + if observed_uncertain && query_supported {
@@ -1252,8 +1499,8 @@ fn run_loop(
                                     eprintln!("fgp-sync: {message}");
                                     failed = true;
                                     idle_period = timings.periodic;
-                                    next_check = Instant::now() + timings.retry;
-                                    set_status(paths, &mut status, "error", &message, false);
+                                    next_check = schedule_retry(Instant::now(), &mut retry_delay);
+                                    set_status(paths, &mut status, "error", &message, false, false);
                                 }
                             }
                         }
@@ -1291,6 +1538,7 @@ fn run_loop(
                 match guard.reconcile(apply) {
                     Ok(_) => {
                         failed = false;
+                        retry_delay = timings.retry;
                         idle_period = timings.periodic;
                         next_check = Instant::now() + idle_period;
                     }
@@ -1301,21 +1549,23 @@ fn run_loop(
                         eprintln!("fgp-sync: {message}");
                         failed = true;
                         idle_period = timings.periodic;
-                        next_check = Instant::now() + timings.retry;
-                        set_status(paths, &mut status, "error", &message, false);
+                        next_check = schedule_retry(Instant::now(), &mut retry_delay);
+                        set_status(paths, &mut status, "error", &message, false, false);
                     }
                 }
             }
         }
 
-        display.update(Card::snapshot_with_version(
+        let now = Instant::now();
+        run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+        refresh_name_sync(paths, &mut status, &names, layout_retry.as_ref());
+        display.update(Card::snapshot_with_name_sync(
             &status,
             true,
             observed,
             module_version,
+            status.name_sync,
         ));
-        let now = Instant::now();
-        run_retries(&mut names, layout_retry.as_mut(), &backend, now);
         let wake_at = retry_deadline(&names, layout_retry.as_ref())
             .map_or(next_check, |due| due.min(next_check));
         let remaining = wake_at.saturating_duration_since(now);
@@ -1323,10 +1573,11 @@ fn run_loop(
         match Watcher::wait_for(watcher.as_ref(), timeout, wait_mask) {
             Ok(Wake::Changed) => {
                 sleep_interruptible(stop, timings.debounce, wait_mask)?;
-                watcher = None;
                 pending_sync = true;
                 failed = false;
+                retry_delay = timings.retry;
                 idle_period = timings.periodic;
+                next_check = Instant::now();
             }
             Ok(Wake::Reattach) => {
                 watcher = None;

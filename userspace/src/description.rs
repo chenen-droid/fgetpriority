@@ -2,7 +2,7 @@
 //! Project a completed daemon observation onto the module card. No polling,
 //! config parsing, or transport queries belong here.
 use crate::netlink::{PolicyState, ZwcMode, ZwcState};
-use crate::state::Status;
+use crate::state::{NameSync, Status};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,7 @@ pub struct Card {
     kernel: KernelMark,
     sync: Sync,
     zwc: ZwcState,
+    names_degraded: bool,
 }
 
 impl Card {
@@ -43,6 +44,22 @@ impl Card {
         paused_cleared: bool,
         observed: Option<PolicyState>,
         expected_version: u32,
+    ) -> Self {
+        Self::snapshot_with_name_sync(
+            status,
+            paused_cleared,
+            observed,
+            expected_version,
+            NameSync::Ok,
+        )
+    }
+
+    pub fn snapshot_with_name_sync(
+        status: &Status,
+        paused_cleared: bool,
+        observed: Option<PolicyState>,
+        expected_version: u32,
+        name_sync: NameSync,
     ) -> Self {
         let expected = if status.paused { 0 } else { status.pairs };
         let sync = if status.paused && !paused_cleared {
@@ -81,6 +98,7 @@ impl Card {
             kernel,
             sync,
             zwc: observed.map(|state| state.zwc).unwrap_or_default(),
+            names_degraded: name_sync == NameSync::Degraded,
         }
     }
 
@@ -89,6 +107,7 @@ impl Card {
             kernel: KernelMark::Unverified,
             sync: Sync::Stopped,
             zwc: ZwcState::default(),
+            names_degraded: false,
         }
     }
 
@@ -124,7 +143,13 @@ impl Card {
                 let sep = if multiline { "\n" } else { " | " };
                 return if zh {
                     let mut summary = if self.kernel == KernelMark::Unverified {
-                        "⚠️内核未核验 · ✅已提交".to_string()
+                        if self.names_degraded {
+                            "⚠️内核未核验 · ⚠️同步(路径表异常)".to_string()
+                        } else {
+                            "⚠️内核未核验 · ✅已提交".to_string()
+                        }
+                    } else if self.names_degraded {
+                        format!("{} · ⚠️同步(路径表异常)", self.kernel_label(zh))
                     } else {
                         format!("{} · ✅同步", self.kernel_label(zh))
                     };
@@ -135,7 +160,13 @@ impl Card {
                     format!("[{summary}] HMA-OSS{sep}{apps} 个应用 · {pairs} 对规则")
                 } else {
                     let mut summary = if self.kernel == KernelMark::Unverified {
-                        "⚠️Unverified · ✅Submitted".to_string()
+                        if self.names_degraded {
+                            "⚠️Unverified · ⚠️Sync(path table error)".to_string()
+                        } else {
+                            "⚠️Unverified · ✅Submitted".to_string()
+                        }
+                    } else if self.names_degraded {
+                        format!("{} · ⚠️Sync(path table error)", self.kernel_label(zh))
                     } else {
                         format!("{} · ✅Sync", self.kernel_label(zh))
                     };
@@ -490,6 +521,35 @@ mod tests {
             card.render(true, false),
             "[✅内核 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
         );
+    }
+
+    #[test]
+    fn degraded_name_sync_marks_ready_card_without_changing_normal_text() {
+        let status = active();
+        let normal =
+            Card::snapshot_with_name_sync(&status, true, observed(187), 20, NameSync::Ok);
+        assert_eq!(
+            normal.render(true, false),
+            "[✅内核 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        let unsupported =
+            Card::snapshot_with_name_sync(&status, true, observed(187), 20, NameSync::Unsupported);
+        assert_eq!(unsupported.render(false, false), normal.render(false, false));
+        let degraded =
+            Card::snapshot_with_name_sync(&status, true, observed(187), 20, NameSync::Degraded);
+        assert_eq!(
+            degraded.render(true, false),
+            "[✅内核 · ⚠️同步(路径表异常)] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        assert_eq!(
+            degraded.render(false, false),
+            "[✅Kernel · ⚠️Sync(path table error)] HMA-OSS | 6 apps · 187 pairs"
+        );
+        assert_eq!(
+            degraded.render(true, true),
+            "[✅内核 · ⚠️同步(路径表异常)] HMA-OSS\n6 个应用 · 187 对规则"
+        );
+        assert_eq!(degraded.render(false, false).lines().count(), 1);
     }
 
     #[test]

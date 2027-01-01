@@ -237,7 +237,21 @@ mod unix {
                 }
                 "--pin" if i + 1 < args.len() => {
                     i += 1;
-                    pin = args[i].parse().ok();
+                    let Ok(cpu) = args[i].parse::<i32>() else {
+                        eprintln!(
+                            "uidbench: --pin expects a CPU index in 0..{}",
+                            libc::CPU_SETSIZE
+                        );
+                        return ExitCode::from(2);
+                    };
+                    if cpu < 0 || cpu as usize >= libc::CPU_SETSIZE as usize {
+                        eprintln!(
+                            "uidbench: --pin CPU {cpu} out of range 0..{}",
+                            libc::CPU_SETSIZE
+                        );
+                        return ExitCode::from(2);
+                    }
+                    pin = Some(cpu);
                 }
                 "--max-ns" if i + 1 < args.len() => {
                     i += 1;

@@ -6,8 +6,13 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_START: Duration = Duration::from_millis(20);
+const POLL_MAX: Duration = Duration::from_millis(200);
+
+fn next_poll_delay(delay: Duration) -> Duration {
+    delay.checked_mul(2).unwrap_or(POLL_MAX).min(POLL_MAX)
+}
 
 /// An open, exclusively locked file grants direct write access. A busy lock
 /// with no published PID is also normal while a CLI writes or a daemon starts.
@@ -26,6 +31,7 @@ pub fn writer(paths: &Paths) -> io::Result<Writer> {
     }
     let file = options.open(paths.lock())?;
     let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut poll = POLL_START;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Writer::Direct(file)),
@@ -40,7 +46,8 @@ pub fn writer(paths: &Paths) -> io::Result<Writer> {
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "writer lock busy"));
         }
-        thread::sleep(POLL_INTERVAL.min(remaining));
+        thread::sleep(poll.min(remaining));
+        poll = next_poll_delay(poll);
     }
 }
 
@@ -113,6 +120,7 @@ pub fn send_request(paths: &Paths, pid: u32, command: RequestCommand) -> Result<
     }
 
     let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut poll = POLL_START;
     loop {
         if let Ok(text) = fs::read_to_string(&result_path) {
             if let Some((reply_id, ok, message)) = state::parse_result(&text) {
@@ -122,12 +130,16 @@ pub fn send_request(paths: &Paths, pid: u32, command: RequestCommand) -> Result<
                 }
             }
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             // Only clean up our own request; never touch another caller's.
+            // A late result written afterwards is ignored by this client and
+            // removed by the daemon's normal 60s result cleanup.
             let _ = fs::remove_file(&request_path);
             let _ = fs::remove_file(&result_path);
             return Err("timed out waiting for daemon reply".to_string());
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll.min(remaining));
+        poll = next_poll_delay(poll);
     }
 }

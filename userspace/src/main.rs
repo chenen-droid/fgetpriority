@@ -18,7 +18,7 @@ mod sync;
 mod watch;
 
 use guard::CONFIRM;
-use state::{Paths, RequestCommand};
+use state::{NameSync, Paths, RequestCommand};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -114,9 +114,15 @@ fn print_dump(resolved: &Resolved) {
 
 fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Result<()> {
     match btf::load_layout() {
-        Ok(layout) => {
-            netlink::submit_layout(&layout, netlink::push_layout);
-        }
+        Ok(layout) => match netlink::submit_layout(&layout, netlink::push_layout) {
+            netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
+            netlink::SubmitStatus::Retryable(message)
+            | netlink::SubmitStatus::Permanent(message) => {
+                return Err(std::io::Error::other(format!(
+                    "kernel layout sync failed: {message}"
+                )));
+            }
+        },
         Err(e) => {
             // Non-RANDSTRUCT kernels may already have the natural layout
             // ready, in which case missing BTF is harmless.
@@ -127,8 +133,13 @@ fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Resu
         }
     }
     netlink::push_policy(pairs)?;
-    netlink::submit_names(names, netlink::push_names);
-    Ok(())
+    match netlink::submit_names(names, netlink::push_names) {
+        netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => Ok(()),
+        netlink::SubmitStatus::Retryable(message)
+        | netlink::SubmitStatus::Permanent(message) => Err(std::io::Error::other(format!(
+            "policy applied but name table sync failed: {message}"
+        ))),
+    }
 }
 
 fn run_once_direct() -> ExitCode {
@@ -262,7 +273,16 @@ fn brief_status(paths: &Paths, kernel: Option<netlink::PolicyState>) -> String {
             out.push_str("kernel_version=unknown\n");
         }
     }
-    let Some(last) = state::Status::read(paths) else {
+    let last = state::Status::read(paths);
+    writeln!(
+        out,
+        "name_sync={}",
+        last.as_ref()
+            .map_or(NameSync::Ok, |status| status.name_sync)
+            .as_str()
+    )
+    .unwrap();
+    let Some(last) = last else {
         out.push_str("last_action=none\n");
         return out;
     };
@@ -306,7 +326,14 @@ fn print_status(paths: &Paths) {
             "no"
         }
     );
-    match state::Status::read(paths) {
+    let last = state::Status::read(paths);
+    println!(
+        "name_sync: {}",
+        last.as_ref()
+            .map_or(NameSync::Ok, |status| status.name_sync)
+            .as_str()
+    );
+    match last {
         Some(status) => {
             println!("last_update_unix: {}", status.updated);
             println!("last_action: {}", status.action);

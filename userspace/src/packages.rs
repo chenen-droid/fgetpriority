@@ -23,7 +23,9 @@ pub struct Package {
 
 impl Package {
     pub fn has_app_dir(&self) -> bool {
-        self.app_dir.unwrap_or(!self.system)
+        // Unknown app_dir stays false: under-counting only pushes the
+        // detector's gap positive, while over-counting causes a negative gap.
+        self.app_dir.unwrap_or(false)
     }
 
     pub fn has_data_dir(&self) -> bool {
@@ -36,6 +38,7 @@ pub struct PackageDb {
     entries: Vec<Package>,
     index: HashMap<String, usize>,
     system_flags_loaded: bool,
+    app_dirs_loaded: bool,
 }
 
 impl PackageDb {
@@ -131,6 +134,7 @@ impl PackageDb {
                 self.entries[i].app_dir = Some(app_dir);
             }
         }
+        self.app_dirs_loaded = true;
         true
     }
 
@@ -204,6 +208,19 @@ impl PackageDb {
         self.system_flags_loaded
     }
 
+    /// Drop cached system-package flags after a failed reload without
+    /// discarding the base package database or app_dir results.
+    pub fn invalidate_system_flags(&mut self) {
+        for entry in &mut self.entries {
+            entry.system = false;
+        }
+        self.system_flags_loaded = false;
+    }
+
+    pub fn has_app_dirs(&self) -> bool {
+        self.app_dirs_loaded
+    }
+
     pub fn load_packages_file(&mut self, path: &Path) -> bool {
         let Ok(bytes) = std::fs::read(path) else {
             return false;
@@ -225,11 +242,15 @@ impl PackageDb {
         }
     }
 
-    pub fn load_app_dirs(&mut self) -> bool {
-        match run_capture(&["package", "list", "packages", "-f"]) {
+    pub fn load_app_dirs_with(&mut self, load: impl FnOnce() -> Option<Vec<u8>>) -> bool {
+        match load() {
             Some(out) => self.parse_cmd_paths(&out),
             None => false,
         }
+    }
+
+    pub fn load_app_dirs(&mut self) -> bool {
+        self.load_app_dirs_with(|| run_capture(&["package", "list", "packages", "-f"]))
     }
 }
 

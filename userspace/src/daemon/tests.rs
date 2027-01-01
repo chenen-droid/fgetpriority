@@ -2,6 +2,29 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fgp-daemon-test-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn idle_period_doubles_up_to_max() {
     let base = Duration::from_secs(30);
@@ -95,6 +118,7 @@ fn only_confirmed_results_update_names() {
         },
         query: &|| unreachable!(),
         layout: None,
+        watch_builds: None,
     };
     let mut guard = Guard::default();
     let mut names = NameTable::default();
@@ -157,6 +181,7 @@ fn failed_policy_never_publishes_names_and_failed_names_are_not_cached() {
         },
         query: &|| unreachable!(),
         layout: None,
+        watch_builds: None,
     };
     let mut guard = Guard::default();
     let mut names = NameTable::default();
@@ -189,6 +214,7 @@ fn failed_names_retry_with_backoff_until_success() {
         },
         query: &|| unreachable!(),
         layout: None,
+        watch_builds: None,
     };
     let mut names = NameTable::default();
     names.sync(&backend, &[NameEntry {
@@ -198,16 +224,16 @@ fn failed_names_retry_with_backoff_until_success() {
     }]);
     assert_eq!(attempts.get(), 1);
     let due1 = names.next_due().unwrap();
-    assert!(!names.flush(&backend, Instant::now()));
+    assert_eq!(names.flush(&backend, Instant::now()), NameSync::Degraded);
     assert_eq!(attempts.get(), 1);
-    assert!(!names.flush(&backend, due1));
+    assert_eq!(names.flush(&backend, due1), NameSync::Degraded);
     assert_eq!(attempts.get(), 2);
     let due2 = names.next_due().unwrap();
     assert!(due2 > due1);
-    assert!(names.flush(&backend, due2));
+    assert_eq!(names.flush(&backend, due2), NameSync::Ok);
     assert_eq!(attempts.get(), 3);
     assert!(names.next_due().is_none());
-    assert!(names.flush(&backend, due2));
+    assert_eq!(names.flush(&backend, due2), NameSync::Ok);
     assert_eq!(attempts.get(), 3);
 }
 
@@ -231,14 +257,273 @@ fn failed_layout_push_retries_until_success() {
     };
     let mut retry = LayoutRetry::new(&layout, &push);
     let t0 = Instant::now();
-    assert!(!retry.flush(t0));
+    assert_eq!(retry.flush(t0), NameSync::Degraded);
     assert_eq!(attempts.get(), 1);
     let due = retry.next_due().unwrap();
-    assert!(!retry.flush(t0));
+    assert_eq!(retry.flush(t0), NameSync::Degraded);
     assert_eq!(attempts.get(), 1);
-    assert!(retry.flush(due));
+    assert_eq!(retry.flush(due), NameSync::Ok);
     assert_eq!(attempts.get(), 2);
     assert!(retry.next_due().is_none());
-    assert!(retry.flush(due));
+    assert_eq!(retry.flush(due), NameSync::Ok);
     assert_eq!(attempts.get(), 2);
+}
+
+#[test]
+fn main_sync_retry_delay_sequence_is_exponential_to_cap() {
+    let mut delay = RETRY;
+    let mut sequence = Vec::new();
+    for _ in 0..8 {
+        sequence.push(delay.as_secs());
+        delay = next_retry_delay(delay);
+    }
+    assert_eq!(sequence, [2, 4, 8, 16, 32, 64, 120, 120]);
+}
+
+#[test]
+fn failed_sync_retries_back_off_and_keep_watcher() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    let dir = TempDir::new("backoff");
+    let root = dir.0.join("misc");
+    let config_dir = root.join("hide_my_applist_test");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.json"), r#"{"scope":{}}"#).unwrap();
+    let module_dir = dir.0.join("module");
+    fs::create_dir_all(&module_dir).unwrap();
+    let paths = Paths::new(module_dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let builds = Arc::new(AtomicUsize::new(0));
+    let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let roots = vec![root];
+    let stop_thread = stop.clone();
+    let paths_thread = paths.clone();
+    let attempts_thread = attempts.clone();
+    let builds_thread = builds.clone();
+    let times_thread = times.clone();
+    let handle = std::thread::spawn(move || {
+        let apply = move |_: &[Pair]| {
+            let n = attempts_thread.fetch_add(1, Ordering::SeqCst) + 1;
+            times_thread.lock().unwrap().push(Instant::now());
+            if n <= 2 {
+                Err(io::Error::other("apply failed"))
+            } else {
+                Ok(())
+            }
+        };
+        let backend = Backend {
+            apply: &apply,
+            names: &|_| Ok(()),
+            query: &|| Err(io::ErrorKind::Unsupported.into()),
+            layout: None,
+            watch_builds: Some(&builds_thread),
+        };
+        run_loop(
+            &roots,
+            &paths_thread,
+            backend,
+            &stop_thread,
+            test_timings(Duration::from_secs(5)),
+            None,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Status::read(&paths).is_some_and(|status| status.action == "cleared") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "sync did not recover");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "failed retries must keep the existing watcher"
+    );
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 3);
+    let first_gap = times[1].duration_since(times[0]);
+    let second_gap = times[2].duration_since(times[1]);
+    assert!(first_gap >= Duration::from_millis(80), "{first_gap:?}");
+    assert!(second_gap > first_gap, "{first_gap:?} vs {second_gap:?}");
+}
+
+#[test]
+fn identical_status_states_are_not_rewritten() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new("status-dedupe");
+    let paths = Paths::new(&dir.0);
+    let mut status = Status {
+        pid: 7,
+        action: "unchanged".into(),
+        message: "no change".into(),
+        config_path: "config.json".into(),
+        apps: 3,
+        pairs: 9,
+        ..Status::default()
+    };
+    save_status(&paths, &mut status, false);
+    let first = fs::metadata(paths.status()).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    save_status(&paths, &mut status, false);
+    let second = fs::metadata(paths.status()).unwrap();
+    assert_eq!(second.ino(), first.ino());
+    assert_eq!(second.modified().unwrap(), first.modified().unwrap());
+
+    status.action = "error".into();
+    status.message = "boom".into();
+    save_status(&paths, &mut status, false);
+    let third = fs::metadata(paths.status()).unwrap();
+    assert_ne!(third.ino(), first.ino());
+    std::thread::sleep(Duration::from_millis(20));
+    save_status(&paths, &mut status, false);
+    let fourth = fs::metadata(paths.status()).unwrap();
+    assert_eq!(fourth.ino(), third.ino());
+
+    status.action = "applied".into();
+    status.message = "ok".into();
+    save_status(&paths, &mut status, true);
+    let applied = Status::read(&paths).unwrap();
+    assert!(applied.updated > 0);
+    assert_eq!(applied.updated, status.updated);
+    status.action = "unchanged".into();
+    status.message = "no change".into();
+    save_status(&paths, &mut status, false);
+    let later = Status::read(&paths).unwrap();
+    assert_eq!(later.action, "unchanged");
+    assert_eq!(later.updated, applied.updated);
+}
+
+#[test]
+fn permanent_name_failures_block_and_produce_failed_reply() {
+    fn invalid() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, "package name table too large")
+    }
+    fn einval() -> io::Error {
+        io::Error::from_raw_os_error(22)
+    }
+    for make_err in [invalid as fn() -> io::Error, einval] {
+        let calls = Cell::new(0);
+        let backend = Backend {
+            apply: &|_| unreachable!(),
+            names: &|_| {
+                calls.set(calls.get() + 1);
+                Err(make_err())
+            },
+            query: &|| unreachable!(),
+            layout: None,
+            watch_builds: None,
+        };
+        let mut names = NameTable::default();
+        let entries = [NameEntry {
+            appid: 10001,
+            flags: 0,
+            name: "com.foo".into(),
+        }];
+        assert_eq!(names.sync(&backend, &entries), NameSync::Degraded);
+        assert_eq!(calls.get(), 1);
+        assert!(names.blocked.is_some());
+        assert_eq!(names.next_due(), None);
+        assert_eq!(
+            names.flush(&backend, Instant::now() + Duration::from_secs(3600)),
+            NameSync::Degraded
+        );
+        assert_eq!(calls.get(), 1);
+
+        let (ok, message) = sync_reply("applied", "policy applied", &names, None);
+        assert!(!ok);
+        assert!(message.contains("policy applied but name table sync failed"));
+        let dir = TempDir::new("reply");
+        let paths = Paths::new(&dir.0);
+        write_reply(&paths, "req-1", ok, &message);
+        let text = fs::read_to_string(paths.result_for("req-1")).unwrap();
+        let (id, parsed_ok, parsed_message) = state::parse_result(&text).unwrap();
+        assert_eq!(id, "req-1");
+        assert!(!parsed_ok);
+        assert!(parsed_message.contains("name table sync failed"));
+
+        // An explicit sync event clears the block and tries again.
+        assert_eq!(names.sync(&backend, &entries), NameSync::Degraded);
+        assert_eq!(calls.get(), 2);
+    }
+}
+
+#[test]
+fn unsupported_name_table_is_not_degraded() {
+    let backend = Backend {
+        apply: &|_| unreachable!(),
+        names: &|_| Err(io::Error::new(io::ErrorKind::Unsupported, "old kernel")),
+        query: &|| unreachable!(),
+        layout: None,
+        watch_builds: None,
+    };
+    let mut names = NameTable::default();
+    let entries = [NameEntry {
+        appid: 10001,
+        flags: 0,
+        name: "com.foo".into(),
+    }];
+    assert_eq!(names.sync(&backend, &entries), NameSync::Unsupported);
+    assert_eq!(names.next_due(), None);
+    let (ok, message) = sync_reply("applied", "policy applied", &names, None);
+    assert!(ok);
+    assert_eq!(message, "policy applied");
+}
+
+#[test]
+fn system_flag_failure_keeps_cached_database() {
+    use crate::hma;
+    let dir = TempDir::new("pkg-cache-flags");
+    let file = dir.0.join("packages.list");
+    fs::write(&file, b"com.caller.black 10100\n").unwrap();
+    let stamp = config::file_stamp(&file);
+    let blacklist = hma::parse_value(
+        &serde_json::json!({
+            "scope": {"com.caller.black": {"extraAppList": ["com.target.extra"]}}
+        }),
+        None,
+    )
+    .unwrap();
+    let whitelist = hma::parse_value(
+        &serde_json::json!({"scope": {"com.caller.white": {"useWhitelist": true}}}),
+        None,
+    )
+    .unwrap();
+    let mut cache = PackageCache::default();
+    let loads = Cell::new(0);
+    let first = cache
+        .load_for_rules_with(
+            &blacklist,
+            stamp.clone(),
+            || {
+                loads.set(loads.get() + 1);
+                let mut db = PackageDb::new();
+                db.add("com.caller.black", 10100);
+                db.add("com.caller.white", 10101);
+                db.add("com.target.extra", 10200);
+                Ok(db)
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+    assert_eq!(loads.get(), 1);
+    let result = cache.load_for_rules_with(
+        &whitelist,
+        stamp.clone(),
+        || Err("must not reload".into()),
+        |_| false,
+    );
+    assert!(result.is_err());
+    assert_eq!(loads.get(), 1);
+    let cached = cache.db.as_ref().expect("cache retained after flag failure");
+    assert!(Rc::ptr_eq(&first, cached));
+    assert_eq!(cache.stamp, stamp);
+    let guard = cached.borrow();
+    assert!(guard.find("com.caller.white").is_some());
+    assert!(!guard.has_system_flags());
+    assert!(guard.entries().iter().all(|entry| !entry.system));
 }

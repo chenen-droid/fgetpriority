@@ -221,6 +221,33 @@ pub fn parse_result(text: &str) -> Option<(String, bool, String)> {
     Some((id, ok, message.to_string()))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameSync {
+    #[default]
+    Ok,
+    Degraded,
+    Unsupported,
+}
+
+impl NameSync {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Degraded => "degraded",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ok" => Some(Self::Ok),
+            "degraded" => Some(Self::Degraded),
+            "unsupported" => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub pid: u32,
@@ -232,6 +259,7 @@ pub struct Status {
     pub config_missing: bool,
     pub apps: usize,
     pub pairs: usize,
+    pub name_sync: NameSync,
 }
 
 fn clean_message(message: &str) -> String {
@@ -247,9 +275,22 @@ impl Status {
             .unwrap_or(0);
     }
 
+    /// Whether every persisted field except the timestamp is identical.
+    pub fn same_persistent(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.paused == other.paused
+            && self.action == other.action
+            && self.message == other.message
+            && self.config_path == other.config_path
+            && self.config_missing == other.config_missing
+            && self.apps == other.apps
+            && self.pairs == other.pairs
+            && self.name_sync == other.name_sync
+    }
+
     pub fn render(&self) -> String {
         format!(
-            "pid={}\npaused={}\nupdated={}\naction={}\nmessage={}\nconfig_path={}\nconfig_missing={}\napps={}\npairs={}\n",
+            "pid={}\npaused={}\nupdated={}\naction={}\nmessage={}\nconfig_path={}\nconfig_missing={}\napps={}\npairs={}\nname_sync={}\n",
             self.pid,
             if self.paused { 1 } else { 0 },
             self.updated,
@@ -258,7 +299,8 @@ impl Status {
             clean_message(&self.config_path),
             u8::from(self.config_missing),
             self.apps,
-            self.pairs
+            self.pairs,
+            self.name_sync.as_str()
         )
     }
 
@@ -278,6 +320,7 @@ impl Status {
                 "config_missing" => status.config_missing = value == "1",
                 "apps" => status.apps = value.parse().unwrap_or(0),
                 "pairs" => status.pairs = value.parse().unwrap_or(0),
+                "name_sync" => status.name_sync = NameSync::parse(value).unwrap_or_default(),
                 _ => {}
             }
         }

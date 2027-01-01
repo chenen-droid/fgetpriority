@@ -9,7 +9,7 @@ pub const APP_UID_MAX: u32 = 19999;
 pub const MAX_PAIRS: usize = 262144;
 pub const MAX_BYTES: usize = MAX_PAIRS * 8;
 const MAX_NAME_BYTES: usize = 32768;
-const MAX_NAME_LEN: usize = 255;
+pub const MAX_NAME_LEN: usize = 255;
 
 const GENL_FAMILY_NAME: &str = "fgp";
 const GENL_VERSION: u8 = 1;
@@ -335,7 +335,7 @@ fn encode_pairs(pairs: &[Pair]) -> Vec<u8> {
     out
 }
 
-fn encode_names(names: &[NameEntry]) -> Result<Vec<u8>, std::io::Error> {
+pub(crate) fn encode_names(names: &[NameEntry]) -> Result<Vec<u8>, std::io::Error> {
     let mut out = Vec::new();
     for entry in names {
         if !(APP_UID_MIN..=APP_UID_MAX).contains(&entry.appid) {
@@ -377,32 +377,53 @@ fn chunk_blob(offset: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Name tables are optional on older kernels. Only cache a successful
-/// submission or a known unsupported operation. Other errors can be retried.
-pub fn submit_names(
-    names: &[NameEntry],
-    write: impl FnOnce(&[NameEntry]) -> std::io::Result<()>,
-) -> bool {
-    match write(names) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => true,
-        Err(e) => {
-            eprintln!("fgp-sync: name table sync failed: {e}");
-            false
-        }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmitStatus {
+    Ok,
+    /// Older kernels do not implement the command.
+    Unsupported,
+    /// Transient transport failure; retry with backoff.
+    Retryable(String),
+    /// Local validation error or kernel -EINVAL; retrying cannot succeed.
+    Permanent(String),
+}
+
+fn submit_error(e: std::io::Error) -> SubmitStatus {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return SubmitStatus::Unsupported;
+    }
+    let permanent = e.kind() == std::io::ErrorKind::InvalidInput
+        || cfg!(any(target_os = "linux", target_os = "android"))
+            && e.raw_os_error() == Some(22); // EINVAL
+    let message = e.to_string();
+    if permanent {
+        SubmitStatus::Permanent(message)
+    } else {
+        SubmitStatus::Retryable(message)
     }
 }
 
-/// Layout offsets are optional on older kernels. Only cache a successful
-/// submission or a known unsupported operation.
-pub fn submit_layout(layout: &Layout, write: impl FnOnce(&Layout) -> std::io::Result<()>) -> bool {
+/// Name tables are optional on older kernels. Invalid tables and explicit
+/// kernel -EINVAL are permanent failures; transient transport errors can be
+/// retried.
+pub fn submit_names(
+    names: &[NameEntry],
+    write: impl FnOnce(&[NameEntry]) -> std::io::Result<()>,
+) -> SubmitStatus {
+    match write(names) {
+        Ok(()) => SubmitStatus::Ok,
+        Err(e) => submit_error(e),
+    }
+}
+
+/// Layout offsets are optional on older kernels.
+pub fn submit_layout(
+    layout: &Layout,
+    write: impl FnOnce(&Layout) -> std::io::Result<()>,
+) -> SubmitStatus {
     match write(layout) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => true,
-        Err(e) => {
-            eprintln!("fgp-sync: kernel layout sync failed: {e}");
-            false
-        }
+        Ok(()) => SubmitStatus::Ok,
+        Err(e) => submit_error(e),
     }
 }
 

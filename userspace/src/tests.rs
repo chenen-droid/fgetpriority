@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -397,7 +398,7 @@ fn system_flags_are_only_requested_when_an_installed_whitelist_needs_them() {
     let seen = Cell::new(None);
     let resolved = sync::resolve_with_rules(&[root.clone()], |rules| {
         seen.set(Some(rules.needs_system_flags(&sample_db())));
-        Ok(sample_db())
+        Ok(Rc::new(RefCell::new(sample_db())))
     })
     .unwrap();
     assert_eq!(seen.get(), Some(false));
@@ -413,7 +414,7 @@ fn system_flags_are_only_requested_when_an_installed_whitelist_needs_them() {
     let seen = Cell::new(None);
     let _ = sync::resolve_with_rules(&[root], |rules| {
         seen.set(Some(rules.needs_system_flags(&sample_db())));
-        Ok(sample_db())
+        Ok(Rc::new(RefCell::new(sample_db())))
     })
     .unwrap();
     assert_eq!(seen.get(), Some(true));
@@ -446,6 +447,109 @@ fn resolved_names_cover_callers_targets_and_shared_appid_packages() {
             (10200, "com.target.alias"),
         ]
     );
+}
+
+#[test]
+fn invalid_package_names_are_skipped_and_table_encodes() {
+    let fixture = Fixture::new("names-invalid");
+    let root = fixture.0.join("misc");
+    fs::create_dir_all(&root).unwrap();
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.black":{"extraAppList":["com.target.extra"]}}}"#,
+    );
+    let mut db = sample_db();
+    db.add("com.example$bad", 10200);
+    db.add("com.foo", 10100);
+    db.add(&"a".repeat(300), 10200);
+    let resolved = sync::resolve_with(&[root], || Ok(db)).unwrap();
+    let names: Vec<(u32, &str)> = resolved
+        .names
+        .iter()
+        .map(|entry| (entry.appid, entry.name.as_str()))
+        .collect();
+    assert!(names.contains(&(10100, "com.foo")));
+    assert!(names.contains(&(10100, "com.caller.black")));
+    assert!(names.contains(&(10200, "com.target.extra")));
+    assert!(!names.iter().any(|(_, name)| *name == "com.example$bad"));
+    assert!(!names.iter().any(|(_, name)| name.len() > 255));
+    let encoded = netlink::encode_names(&resolved.names).unwrap();
+    assert!(!encoded.is_empty());
+}
+
+#[test]
+fn app_dir_cache_is_shared_and_failed_query_keeps_flags() {
+    let fixture = Fixture::new("app-dir-cache");
+    let root = fixture.0.join("misc");
+    fs::create_dir_all(&root).unwrap();
+    write_config(
+        &root,
+        r#"{"scope":{"com.caller.black":{"extraAppList":["com.target.extra"]}}}"#,
+    );
+    let shared = Rc::new(RefCell::new(sample_db()));
+    let first_calls = Cell::new(0);
+    let out = b"package:/data/app/~~a==/com.target.extra-b==/base.apk=com.target.extra\n".to_vec();
+    let out1 = out.clone();
+    let first = sync::resolve_with_rules_using(
+        &[root.clone()],
+        |_| Ok(Rc::clone(&shared)),
+        |db| {
+            first_calls.set(first_calls.get() + 1);
+            db.load_app_dirs_with(|| Some(out1))
+        },
+    )
+    .unwrap();
+    assert_eq!(first_calls.get(), 1);
+    let target = first
+        .names
+        .iter()
+        .find(|entry| entry.name == "com.target.extra")
+        .unwrap();
+    assert_ne!(target.flags & netlink::NAME_FLAG_APP_DIR, 0);
+
+    // Same cached database: app_dir already loaded, backend is not called.
+    let hit_calls = Cell::new(0);
+    let second = sync::resolve_with_rules_using(
+        &[root.clone()],
+        |_| Ok(Rc::clone(&shared)),
+        |db| {
+            hit_calls.set(hit_calls.get() + 1);
+            db.load_app_dirs()
+        },
+    )
+    .unwrap();
+    assert_eq!(hit_calls.get(), 0);
+    assert_eq!(second.names, first.names);
+
+    // A failed query after a previous success keeps the cached flags.
+    let mut db = sample_db();
+    assert!(db.load_app_dirs_with(|| Some(out)));
+    assert_eq!(db.find("com.target.extra").unwrap().app_dir, Some(true));
+    assert!(!db.load_app_dirs_with(|| None));
+    assert_eq!(db.find("com.target.extra").unwrap().app_dir, Some(true));
+
+    // Never loaded: APP_DIR stays unset even for non-system packages.
+    let shared_fail = Rc::new(RefCell::new(sample_db()));
+    let fail_calls = Cell::new(0);
+    let failed = sync::resolve_with_rules_using(
+        &[root],
+        |_| Ok(Rc::clone(&shared_fail)),
+        |db| {
+            fail_calls.set(fail_calls.get() + 1);
+            db.load_app_dirs_with(|| None)
+        },
+    )
+    .unwrap();
+    assert_eq!(fail_calls.get(), 1);
+    assert!(failed
+        .names
+        .iter()
+        .all(|entry| entry.flags & netlink::NAME_FLAG_APP_DIR == 0));
+    assert!(shared_fail
+        .borrow()
+        .entries()
+        .iter()
+        .all(|entry| !entry.has_app_dir()));
 }
 
 #[test]
@@ -1150,6 +1254,7 @@ fn state_files_requests_and_status_roundtrip() {
         config_missing: false,
         apps: 3,
         pairs: 7,
+        name_sync: state::NameSync::Ok,
     };
     status.write(&paths).unwrap();
     let parsed = Status::read(&paths).unwrap();
@@ -1163,7 +1268,7 @@ fn brief_status_keeps_live_observations_and_last_record_separate() {
     let empty = brief_status(&paths, None);
     assert_eq!(
         empty,
-        "daemon_running=0\ndaemon_pid=0\npaused=0\nkernel_available=0\nlast_action=none\n"
+        "daemon_running=0\ndaemon_pid=0\npaused=0\nkernel_available=0\nname_sync=ok\nlast_action=none\n"
     );
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
 
@@ -1218,6 +1323,29 @@ fn brief_status_keeps_live_observations_and_last_record_separate() {
         let out = brief_status(&paths, None);
         assert!(out.contains(&format!("last_clear_reason={reason}\n")));
         assert!(!out.contains("last_apps="));
+    }
+}
+
+#[test]
+fn brief_status_reports_name_sync_state() {
+    let fixture = Fixture::new("brief-names");
+    let paths = Paths::new(&fixture.0);
+    let mut status = Status {
+        action: "applied".into(),
+        config_path: "config.json".into(),
+        apps: 1,
+        pairs: 1,
+        updated: 5,
+        ..Status::default()
+    };
+    for (sync, text) in [
+        (state::NameSync::Degraded, "name_sync=degraded\n"),
+        (state::NameSync::Unsupported, "name_sync=unsupported\n"),
+        (state::NameSync::Ok, "name_sync=ok\n"),
+    ] {
+        status.name_sync = sync;
+        status.write(&paths).unwrap();
+        assert!(brief_status(&paths, None).contains(text));
     }
 }
 
@@ -1962,7 +2090,7 @@ mod device {
             })
             .unwrap();
         assert_eq!(calls.get(), 1);
-        // Same stamp -> cached copy, loader is not called.
+        // Same stamp -> cached handle, loader is not called and no deep clone.
         let second = cache
             .load_with(config::file_stamp(&file), || {
                 calls.set(calls.get() + 1);
@@ -1970,7 +2098,8 @@ mod device {
             })
             .unwrap();
         assert_eq!(calls.get(), 1);
-        assert_eq!(second.entries(), first.entries());
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!(second.borrow().entries(), first.borrow().entries());
 
         // Changed packages.list -> reload.
         fs::write(&file, b"com.a 10001\ncom.b 10002\n").unwrap();
@@ -1983,7 +2112,7 @@ mod device {
             })
             .unwrap();
         assert_eq!(calls.get(), 2);
-        assert_eq!(third.len(), 2);
+        assert_eq!(third.borrow().len(), 2);
 
         // No stamp (missing/unreadable file) is never cached.
         let _ = cache
