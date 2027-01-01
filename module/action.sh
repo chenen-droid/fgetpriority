@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# Read-only diagnostics. Do not start the daemon or change the pause marker.
+# Diagnostics, plus a one-shot Oplus debug_package cleanup on Oplus devices.
+# Do not start the daemon or change the pause marker.
 MODDIR=${0%/*}
 . "$MODDIR/status.sh"
 fgp_locale
@@ -188,4 +189,43 @@ if fgp_load_error_current; then
 	printf '\n'
 	fgp_text '【最近一次加载错误】' '[Last load error]'
 	sed -n '/^--- error ---$/,$p' "$MODDIR/.fgp-load-error" 2>/dev/null | tail -n 20
+fi
+
+# Oplus (ColorOS) records packages installed via adb/pm in
+# Settings.Secure.debug_package, which detectors compare against the visible
+# package list.  Only touch it on Oplus devices and only from manual Action.
+fgp_is_oplus() {
+	case "$(getprop ro.build.version.oplusrom 2>/dev/null)$(getprop ro.build.version.opporom 2>/dev/null)" in
+		?*) return 0 ;;
+	esac
+	case "$(getprop ro.product.brand 2>/dev/null) $(getprop ro.product.manufacturer 2>/dev/null)" in
+		*OPPO*|*OnePlus*|*Oneplus*|*oneplus*|*realme*|*Realme*|*REALME*) return 0 ;;
+	esac
+	return 1
+}
+
+if fgp_is_oplus && command -v settings >/dev/null 2>&1; then
+	debug_pkg=$(settings get secure debug_package 2>/dev/null | tr -d '\r')
+	if [ -n "$debug_pkg" ] && [ "$debug_pkg" != null ]; then
+		debug_bak="$MODDIR/.debug_package.bak"
+		printf '\n'
+		if [ ! -e "$debug_bak" ]; then
+			if printf '%s\n' "$debug_pkg" > "$debug_bak" 2>/dev/null; then
+				chmod 600 "$debug_bak" 2>/dev/null || :
+				fgp_text "已备份 ColorOS 安装记录（debug_package）到 ${debug_bak##*/}" "Backed up ColorOS install record (debug_package) to ${debug_bak##*/}"
+			else
+				fgp_text '⚠️ 无法备份 ColorOS 安装记录，跳过清理' '⚠️ Cannot back up ColorOS install record; skipped cleanup'
+				debug_bak=
+			fi
+		fi
+		if [ -n "$debug_bak" ]; then
+			settings delete secure debug_package >/dev/null 2>&1
+			debug_new=$(settings get secure debug_package 2>/dev/null | tr -d '\r')
+			if [ -z "$debug_new" ] || [ "$debug_new" = null ]; then
+				fgp_text '🧹 已清理 ColorOS 安装记录（debug_package）' '🧹 Cleared ColorOS install record (debug_package)'
+			else
+				fgp_text '⚠️ ColorOS 安装记录清理失败' '⚠️ Failed to clear ColorOS install record'
+			fi
+		fi
+	fi
 fi

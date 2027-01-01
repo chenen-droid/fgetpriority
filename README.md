@@ -32,6 +32,8 @@
 
 刷新模块列表就能看到新状态。点 **Action** 可以实时查看守护进程、内核规则表和零宽模式（只读，不会枚举应用包）。想看和最新配置的对比，用 root 执行 `/data/adb/modules/fgetpriority-next/bin/fgp-sync --status`，会多打印一行 `zero_width: <模式> (layout ...)`。卡片和 Action 会按系统语言显示中文或英文。
 
+在 OPPO / 一加 / realme（ColorOS）设备上，点 **Action** 时如果检测到系统里存在用 ADB/pm 安装应用留下的 `debug_package` 记录，会先备份到 `/data/adb/modules/fgetpriority-next/.debug_package.bak`，再清空这条记录（Duck Detector 等检测器会拿它和可见应用列表对照，对不上就会报警告）；其它机型不会碰这个设置，也不会自动在开机时执行。备份只在第一次清理时生成，恢复可执行 `settings put secure debug_package "$(cat /data/adb/modules/fgetpriority-next/.debug_package.bak)"`。
+
 ## 支持的内核和自己编译
 
 预编译的模块包覆盖 Android 12–17 的标准 GKI 内核（`android12-5.10` 到 `android17-6.18`，Linux 5.10–6.18）。
