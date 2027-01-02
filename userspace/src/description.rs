@@ -439,6 +439,27 @@ mod tests {
     }
 
     #[test]
+    fn unarmed_aware_kernel_shows_inactive_badge() {
+        let status = active();
+        let mut state = observed(187).unwrap();
+        state.abi = crate::netlink::AbiState {
+            aware: true,
+            required: true,
+            ready: false,
+            armed: false,
+        };
+        let card = Card::snapshot_with_version(&status, true, Some(state), 20);
+        assert_eq!(
+            card.render(true, false),
+            "[⚠️内核未启用 · ✅同步] HMA-OSS | 6 个应用 · 187 对规则"
+        );
+        assert_eq!(
+            card.render(false, false),
+            "[⚠️Kernel inactive · ✅Sync] HMA-OSS | 6 apps · 187 pairs"
+        );
+    }
+
+    #[test]
     fn card_shows_zero_width_guard_state() {
         let status = active();
         let state = |mode, layout_ready| {
