@@ -28,6 +28,7 @@ const RETRY: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(120);
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const QUERY_FAILURE_LIMIT: u8 = 3;
+const ARM_GRACE: Duration = Duration::from_secs(30);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -89,6 +90,7 @@ struct Timings {
     debounce: Duration,
     wait_slice: Duration,
     confirm: Duration,
+    arm_grace: Duration,
 }
 
 impl Default for Timings {
@@ -102,6 +104,7 @@ impl Default for Timings {
             // periodic check itself may back off up to periodic_max.
             wait_slice: PERIODIC_MAX,
             confirm: CONFIRM,
+            arm_grace: ARM_GRACE,
         }
     }
 }
@@ -119,6 +122,7 @@ fn test_timings(periodic: Duration) -> Timings {
         debounce: Duration::from_millis(40),
         wait_slice: Duration::from_millis(40),
         confirm: Duration::from_millis(20),
+        arm_grace: Duration::from_millis(120),
     }
 }
 
@@ -186,6 +190,37 @@ pub(crate) fn run_loop_for_test_with_query(
         },
         stop,
         test_timings(periodic),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_loop_for_test_with_abi(
+    roots: &[PathBuf],
+    paths: &Paths,
+    stop: &AtomicBool,
+    apply: impl Fn(&[crate::policy::Pair]) -> io::Result<()>,
+    query: impl Fn() -> io::Result<PolicyState>,
+    abi: &crate::btf::Abi,
+    push_abi: impl Fn(&crate::btf::Abi) -> io::Result<()>,
+    arm_grace: Duration,
+) -> io::Result<()> {
+    let mut timings = test_timings(Duration::from_millis(200));
+    timings.arm_grace = arm_grace;
+    run_loop(
+        roots,
+        paths,
+        Backend {
+            apply: &apply,
+            names: &|_| Ok(()),
+            query: &query,
+            layout: None,
+            abi: Some((abi, &push_abi)),
+            #[cfg(test)]
+            watch_builds: None,
+        },
+        stop,
+        timings,
         None,
     )
 }
@@ -573,18 +608,174 @@ impl<'a> LayoutRetry<'a> {
         }
         out
     }
+
+    /// Stop automatic SET_ABI attempts without recording a permanent error
+    /// (kernel already armed, old kernel, or arm circuit breaker engaged).
+    fn abi_disable(&mut self) {
+        self.abi.pending = false;
+        self.abi.retry_after = None;
+        self.abi.blocked = None;
+        self.abi.health = NameSync::Ok;
+        self.abi.error = None;
+    }
+
+    fn abi_rearm(&mut self) -> bool {
+        if self.abi.value.is_none() {
+            return false;
+        }
+        self.abi.pending = true;
+        self.abi.retry_after = None;
+        self.abi.retry_delay = RETRY;
+        self.abi.blocked = None;
+        self.abi.health = NameSync::Ok;
+        self.abi.error = None;
+        true
+    }
+}
+
+/// .arm_attempt bookkeeping and the post-arm grace deadline. The marker is
+/// written before an automatic or manual SET_ABI and removed once the attempt
+/// settles (success after the grace window, rejected, or unsupported).
+struct ArmControl {
+    /// boot_id currently written to .arm_attempt; None means no marker is
+    /// owned (armed at startup, old kernel, or circuit-breaker blocked).
+    marker_boot: Option<String>,
+    /// True while automatic arming must stay suppressed (stale marker from a
+    /// previous boot, unreadable boot id, or a missing ABI payload).
+    blocked: bool,
+    /// Legacy kernel module (no runtime-ABI awareness): its hooks are active
+    /// without SET_ABI, so an ABI submission error must not block policy.
+    legacy: bool,
+    grace_deadline: Option<Instant>,
+}
+
+impl ArmControl {
+    fn new() -> Self {
+        Self {
+            marker_boot: None,
+            blocked: false,
+            legacy: false,
+            grace_deadline: None,
+        }
+    }
+
+    /// Policy commits are rejected while hooks are unarmed; skip them while
+    /// the ABI step is still pending, permanently rejected, or suppressed.
+    fn policy_blocked(&self, layout: Option<&LayoutRetry<'_>>) -> bool {
+        self.blocked
+            || (!self.legacy
+                && layout.is_some_and(|lr| lr.abi.pending || lr.abi.blocked.is_some()))
+    }
+
+    fn flush_layout(
+        &mut self,
+        layout: Option<&mut LayoutRetry<'_>>,
+        paths: &Paths,
+        timings: &Timings,
+        now: Instant,
+    ) {
+        let Some(lr) = layout else {
+            return;
+        };
+        let abi_attempted = self.marker_boot.is_some() && lr.abi.due(now);
+        lr.flush(now);
+        if !abi_attempted {
+            return;
+        }
+        if !lr.abi.pending {
+            if lr.abi.health == NameSync::Ok {
+                self.grace_deadline = Some(now + timings.arm_grace);
+            } else {
+                remove_file_if_exists(&paths.arm_attempt());
+            }
+            self.marker_boot = None;
+        } else if lr.abi.blocked.is_some() {
+            remove_file_if_exists(&paths.arm_attempt());
+            self.marker_boot = None;
+        }
+    }
+
+    fn wake_at(&self, base: Instant) -> Instant {
+        self.grace_deadline.map_or(base, |due| base.min(due))
+    }
+
+    fn expire_grace(
+        &mut self,
+        layout: Option<&mut LayoutRetry<'_>>,
+        query: &dyn Fn() -> io::Result<PolicyState>,
+        paths: &Paths,
+        retry: Duration,
+        now: Instant,
+    ) {
+        let Some(due) = self.grace_deadline else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        match query() {
+            Ok(state) => {
+                remove_file_if_exists(&paths.arm_attempt());
+                self.grace_deadline = None;
+                if !state.abi.armed {
+                    // Armed state disappeared during the grace window: stop
+                    // automatic retries and treat arming as blocked.
+                    self.blocked = true;
+                    if let Some(lr) = layout {
+                        lr.abi_disable();
+                    }
+                }
+            }
+            Err(_) => {
+                // Cannot confirm arming; keep the marker and recheck soon.
+                self.grace_deadline = Some(now + retry);
+            }
+        }
+    }
+}
+
+fn remove_file_if_exists(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("fgp-sync: cannot remove {}: {e}", path.display()),
+    }
 }
 
 fn run_retries(
     names: &mut NameTable,
     layout: Option<&mut LayoutRetry<'_>>,
+    arm: &mut ArmControl,
+    paths: &Paths,
+    timings: &Timings,
     backend: &Backend<'_>,
     now: Instant,
 ) {
     names.retry(backend, now);
-    if let Some(layout) = layout {
-        layout.flush(now);
+    arm.flush_layout(layout, paths, timings, now);
+}
+
+fn clear_tables_gated(
+    names: &mut NameTable,
+    backend: &Backend<'_>,
+    arm: &ArmControl,
+    layout: Option<&LayoutRetry<'_>>,
+) -> io::Result<()> {
+    if !arm.policy_blocked(layout) {
+        (backend.apply)(&[])?;
     }
+    names.sync(backend, &[]);
+    Ok(())
+}
+
+fn wake_deadline(
+    names: &NameTable,
+    layout: Option<&LayoutRetry<'_>>,
+    arm: &ArmControl,
+    next_check: Instant,
+) -> Instant {
+    let base = retry_deadline(names, layout).map_or(next_check, |due| due.min(next_check));
+    arm.wake_at(base)
 }
 
 fn retry_deadline(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> Option<Instant> {
@@ -961,30 +1152,23 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             None
         }
     };
-    let layout = match blob.as_ref() {
-        Some(data) => match crate::btf::parse_layout(data) {
-            Ok(layout) => Some(layout),
-            Err(e) => {
+    let (layout, abi) = match blob.as_ref() {
+        Some(data) => {
+            let (layout, abi) = crate::btf::parse_layout_and_abi(data);
+            if layout.is_none() {
                 let ready = client
                     .query_state()
                     .is_ok_and(|state| state.zwc.layout_ready);
                 if !ready {
-                    eprintln!("fgp-sync: kernel layout unavailable: {e}");
+                    eprintln!("fgp-sync: kernel layout unavailable: BTF parse failed");
                 }
-                None
             }
-        },
-        None => None,
-    };
-    let abi = match blob.as_ref() {
-        Some(data) => match crate::btf::parse_abi(data) {
-            Ok(abi) => Some(abi),
-            Err(e) => {
-                eprintln!("fgp-sync: kernel ABI layout unavailable: {e}");
-                None
+            if abi.is_none() {
+                eprintln!("fgp-sync: kernel ABI layout unavailable: BTF parse failed");
             }
-        },
-        None => None,
+            (layout, abi)
+        }
+        None => (None, None),
     };
     let client = RefCell::new(client);
     let push_layout = |layout: &crate::btf::Layout| client.borrow_mut().push_layout(layout);
@@ -1027,10 +1211,72 @@ fn run_loop(
         .then(|| LayoutRetry::new(backend.layout, backend.abi));
     purge_control_files(paths);
     let _pid_guard = PidGuard::create(&paths.pid())?;
+
+    let mut arm = ArmControl::new();
+    match query() {
+        Ok(state) if state.abi.aware && state.abi.armed => {
+            // Init self-test armed the hooks; nothing to upload and the
+            // circuit-breaker marker must stay untouched.
+            if let Some(layout) = layout_retry.as_mut() {
+                layout.abi_disable();
+            }
+        }
+        Ok(state) if state.abi.aware && !state.abi.armed => {
+            if backend.abi.is_none() {
+                // No ABI payload can ever be validated; keep policy commits
+                // off so they do not loop on -EINVAL.
+                arm.blocked = true;
+                if let Some(layout) = layout_retry.as_mut() {
+                    layout.abi_disable();
+                }
+            } else {
+                match (state::boot_id(), paths.arm_attempt_boot()) {
+                    (Some(boot), None) => arm.marker_boot = Some(boot),
+                    (Some(boot), Some(prev)) if prev == boot => {
+                        arm.marker_boot = Some(boot);
+                    }
+                    _ => {
+                        // A previous boot died while arming hooks (or the
+                        // boot id is unreadable): skip automatic arming.
+                        arm.blocked = true;
+                        if let Some(layout) = layout_retry.as_mut() {
+                            layout.abi_disable();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(_) => {
+            arm.legacy = true;
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            arm.legacy = true;
+        }
+        Err(_) => match (state::boot_id(), paths.arm_attempt_boot()) {
+            (Some(boot), None) => arm.marker_boot = Some(boot),
+            (Some(boot), Some(prev)) if prev == boot => arm.marker_boot = Some(boot),
+            _ => {
+                arm.blocked = true;
+                if let Some(layout) = layout_retry.as_mut() {
+                    layout.abi_disable();
+                }
+            }
+        },
+    }
+    if let Some(boot) = arm.marker_boot.clone() {
+        if let Err(e) = state::write_atomic(&paths.arm_attempt(), &format!("{boot}\n")) {
+            eprintln!("fgp-sync: cannot write arm attempt marker: {e}");
+            arm.blocked = true;
+            arm.marker_boot = None;
+            if let Some(layout) = layout_retry.as_mut() {
+                layout.abi_disable();
+            }
+        }
+    }
     // Send the runtime ABI and layout before the first policy/name sync so
     // the kernel never arms hooks with guessed offsets.
-    if let Some(layout) = layout_retry.as_mut() {
-        layout.flush(Instant::now());
+    if layout_retry.is_some() {
+        arm.flush_layout(layout_retry.as_mut(), paths, &timings, Instant::now());
     }
     let mut guard = Guard::default();
     let mut paused = paths.is_paused();
@@ -1050,10 +1296,34 @@ fn run_loop(
     let mut observed_uncertain = false;
     let mut display = Publisher::new(paths);
     let mut package_cache = PackageCache::default();
+    let initial_blocked = arm.policy_blocked(layout_retry.as_ref());
+    let initial_message = if initial_blocked && !paused {
+        if arm.blocked {
+            "kernel hooks inactive: automatic arming skipped for safety (tap Action to retry)"
+                .to_string()
+        } else if let Some(reason) = layout_retry
+            .as_ref()
+            .and_then(|lr| lr.abi.blocked.as_deref().or(lr.abi.error.as_deref()))
+        {
+            format!("kernel hooks inactive: {reason}")
+        } else {
+            "kernel hooks inactive (tap Action to retry)".to_string()
+        }
+    } else {
+        String::new()
+    };
     let mut status = Status {
         pid: std::process::id(),
         paused,
-        action: if paused { "paused" } else { "starting" }.to_string(),
+        action: if paused {
+            "paused"
+        } else if initial_blocked {
+            "error"
+        } else {
+            "starting"
+        }
+        .to_string(),
+        message: initial_message,
         name_sync: combined_name_sync(&names, layout_retry.as_ref()),
         ..Status::default()
     };
@@ -1061,6 +1331,13 @@ fn run_loop(
 
     while !stop.load(Ordering::SeqCst) {
         cleanup_old_results(paths);
+        arm.expire_grace(
+            layout_retry.as_mut(),
+            query,
+            paths,
+            timings.retry,
+            Instant::now(),
+        );
         let requests = take_requests(paths);
         if !requests.is_empty() {
             idle_period = timings.periodic;
@@ -1086,7 +1363,12 @@ fn run_loop(
                             for id in reply_after_sync.drain(..) {
                                 write_reply(paths, &id, false, "superseded by clear request");
                             }
-                            match names.clear_tables(&backend) {
+                            match clear_tables_gated(
+                                &mut names,
+                                &backend,
+                                &arm,
+                                layout_retry.as_ref(),
+                            ) {
                                 Ok(()) => {
                                     paused_cleared = true;
                                     message = "policy cleared; management paused".to_string();
@@ -1153,19 +1435,27 @@ fn run_loop(
                         paused = false;
                         paused_cleared = true;
                         guard = Guard::default();
-                        pending_sync = true;
-                        failed = false;
-                        retry_delay = timings.retry;
-                        next_check = Instant::now();
-                        reply_after_sync.push(request.id.clone());
-                        set_status(
-                            paths,
-                            &mut status,
-                            "resuming",
-                            "manual resume requested",
-                            false,
-                            false,
-                        );
+                        if arm.policy_blocked(layout_retry.as_ref()) {
+                            pending_sync = false;
+                            next_check = Instant::now();
+                            let message = "management resumed, but kernel hooks are inactive (tap Action to retry arming)";
+                            write_reply(paths, &request.id, false, message);
+                            set_status(paths, &mut status, "error", message, false, false);
+                        } else {
+                            pending_sync = true;
+                            failed = false;
+                            retry_delay = timings.retry;
+                            next_check = Instant::now();
+                            reply_after_sync.push(request.id.clone());
+                            set_status(
+                                paths,
+                                &mut status,
+                                "resuming",
+                                "manual resume requested",
+                                false,
+                                false,
+                            );
+                        }
                     }
                     Err(e) => {
                         let message = format!("cannot clear paused state: {e}");
@@ -1181,12 +1471,153 @@ fn run_loop(
                             false,
                             "daemon is paused (use --resume to resume management)",
                         );
+                    } else if arm.policy_blocked(layout_retry.as_ref()) {
+                        write_reply(
+                            paths,
+                            &request.id,
+                            false,
+                            "kernel hooks are inactive (tap Action to retry arming)",
+                        );
                     } else {
                         pending_sync = true;
                         failed = false;
                         retry_delay = timings.retry;
                         next_check = Instant::now();
                         reply_after_sync.push(request.id.clone());
+                    }
+                }
+                RequestCommand::Arm => {
+                    let now = Instant::now();
+                    let probe = query();
+                    match probe {
+                        Ok(s) if s.abi.armed => {
+                            write_reply(paths, &request.id, true, "kernel hooks already armed");
+                        }
+                        Ok(s) if !s.abi.aware => {
+                            write_reply(
+                                paths,
+                                &request.id,
+                                false,
+                                "kernel does not support runtime ABI arming",
+                            );
+                        }
+                        Ok(_) => {
+                            let prepared = layout_retry
+                                .as_ref()
+                                .is_some_and(|lr| lr.abi.value.is_some());
+                            if !prepared {
+                                write_reply(
+                                    paths,
+                                    &request.id,
+                                    false,
+                                    "kernel ABI layout unavailable",
+                                );
+                            } else {
+                                match state::boot_id() {
+                                    None => {
+                                        write_reply(
+                                            paths,
+                                            &request.id,
+                                            false,
+                                            "cannot read kernel boot id",
+                                        );
+                                    }
+                                    Some(boot) => {
+                                        if let Err(e) = state::write_atomic(
+                                            &paths.arm_attempt(),
+                                            &format!("{boot}\n"),
+                                        ) {
+                                            write_reply(
+                                                paths,
+                                                &request.id,
+                                                false,
+                                                &format!("cannot write arm attempt marker: {e}"),
+                                            );
+                                        } else {
+                                            arm.blocked = false;
+                                            arm.grace_deadline = None;
+                                            if let Some(lr) = layout_retry.as_mut() {
+                                                let _ = lr.abi_rearm();
+                                            }
+                                            arm.marker_boot = Some(boot);
+                                            arm.flush_layout(
+                                                layout_retry.as_mut(),
+                                                paths,
+                                                &timings,
+                                                now,
+                                            );
+                                            let (ok, message) = match layout_retry.as_ref() {
+                                                Some(lr) if !lr.abi.pending => {
+                                                    if lr.abi.health == NameSync::Ok {
+                                                        failed = false;
+                                                        retry_delay = timings.retry;
+                                                        next_check = now;
+                                                        if !paused {
+                                                            pending_sync = true;
+                                                        }
+                                                        (true, "kernel hooks armed".to_string())
+                                                    } else {
+                                                        (
+                                                            true,
+                                                            "kernel does not support runtime ABI arming"
+                                                                .to_string(),
+                                                        )
+                                                    }
+                                                }
+                                                Some(lr) => {
+                                                    if let Some(reason) = lr.abi.blocked.as_deref()
+                                                    {
+                                                        (
+                                                            false,
+                                                            format!(
+                                                                "kernel ABI sync rejected: {reason}"
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        let reason = lr
+                                                            .abi
+                                                            .error
+                                                            .as_deref()
+                                                            .unwrap_or("kernel ABI sync failed");
+                                                        (
+                                                            false,
+                                                            format!(
+                                                                "kernel ABI sync failed, retry scheduled: {reason}"
+                                                            ),
+                                                        )
+                                                    }
+                                                }
+                                                None => (
+                                                    false,
+                                                    "kernel ABI sync unavailable".to_string(),
+                                                ),
+                                            };
+                                            status.name_sync = combined_name_sync(
+                                                &names,
+                                                layout_retry.as_ref(),
+                                            );
+                                            write_reply(paths, &request.id, ok, &message);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            write_reply(
+                                paths,
+                                &request.id,
+                                false,
+                                "kernel does not support runtime ABI arming",
+                            );
+                        }
+                        Err(e) => {
+                            write_reply(
+                                paths,
+                                &request.id,
+                                false,
+                                &format!("cannot query kernel state: {e}"),
+                            );
+                        }
                     }
                 }
             }
@@ -1198,7 +1629,12 @@ fn run_loop(
         if paused {
             if Instant::now() >= next_check {
                 if !paused_cleared {
-                    match names.clear_tables(&backend) {
+                    match clear_tables_gated(
+                        &mut names,
+                        &backend,
+                        &arm,
+                        layout_retry.as_ref(),
+                    ) {
                         Ok(()) => {
                             paused_cleared = true;
                             failed = false;
@@ -1236,7 +1672,12 @@ fn run_loop(
                     match query() {
                         Ok(state) => {
                             if state.count != 0 {
-                                match names.clear_tables(&backend) {
+                                match clear_tables_gated(
+                        &mut names,
+                        &backend,
+                        &arm,
+                        layout_retry.as_ref(),
+                    ) {
                                     Ok(()) => {
                                         record_after_mutation(
                                             query,
@@ -1302,7 +1743,12 @@ fn run_loop(
                                     eprintln!(
                                         "fgp-sync: kernel state query failed repeatedly; rewriting empty policy"
                                     );
-                                    match names.clear_tables(&backend) {
+                                    match clear_tables_gated(
+                        &mut names,
+                        &backend,
+                        &arm,
+                        layout_retry.as_ref(),
+                    ) {
                                         Ok(()) => {
                                             failed = false;
                                             retry_delay = timings.retry;
@@ -1350,7 +1796,12 @@ fn run_loop(
                     // Old kernel without GET_STATE: periodically rewrite the
                     // empty table so external writers cannot leave one active
                     // while management is paused.
-                    match names.clear_tables(&backend) {
+                    match clear_tables_gated(
+                        &mut names,
+                        &backend,
+                        &arm,
+                        layout_retry.as_ref(),
+                    ) {
                         Ok(()) => {
                             failed = false;
                             retry_delay = timings.retry;
@@ -1380,7 +1831,15 @@ fn run_loop(
                 }
             }
             let now = Instant::now();
-            run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+            run_retries(
+                &mut names,
+                layout_retry.as_mut(),
+                &mut arm,
+                paths,
+                &timings,
+                &backend,
+                now,
+            );
             refresh_name_sync(paths, &mut status, &names, layout_retry.as_ref());
             display.update(Card::snapshot_with_name_sync(
                 &status,
@@ -1389,13 +1848,15 @@ fn run_loop(
                 module_version,
                 status.name_sync,
             ));
-            let wake_at = retry_deadline(&names, layout_retry.as_ref())
-                .map_or(next_check, |due| due.min(next_check));
+            let wake_at = wake_deadline(&names, layout_retry.as_ref(), &arm, next_check);
             let remaining = wake_at.saturating_duration_since(now);
             sleep_interruptible(stop, remaining.min(timings.wait_slice), wait_mask)?;
             continue;
         }
 
+        if pending_sync && arm.policy_blocked(layout_retry.as_ref()) {
+            pending_sync = false;
+        }
         if pending_sync {
             if watcher.is_none() {
                 match make_watcher(roots) {
@@ -1522,14 +1983,18 @@ fn run_loop(
         }
 
         if Instant::now() >= next_check {
-            let stamp_changed = last_stamp.as_ref() != Some(&current_stamp(roots));
+            let stamp = current_stamp(roots);
+            let stamp_changed = last_stamp.as_ref() != Some(&stamp);
             if stamp_changed {
-                failed = false;
-                retry_delay = timings.retry;
-                pending_sync = true;
-                idle_period = timings.periodic;
-                next_check = Instant::now();
-                continue;
+                last_stamp = Some(stamp);
+                if !arm.policy_blocked(layout_retry.as_ref()) {
+                    failed = false;
+                    retry_delay = timings.retry;
+                    pending_sync = true;
+                    idle_period = timings.periodic;
+                    next_check = Instant::now();
+                    continue;
+                }
             }
             if failed {
                 pending_sync = true;
@@ -1565,6 +2030,18 @@ fn run_loop(
                                 timings.periodic_max
                             };
                             idle_period = next_idle_period(idle_period, timings.periodic, max);
+                            next_check = Instant::now() + idle_period;
+                        } else if arm.policy_blocked(layout_retry.as_ref()) {
+                            observed = Some(state);
+                            observed_uncertain = false;
+                            query_failures = 0;
+                            failed = false;
+                            retry_delay = timings.retry;
+                            idle_period = next_idle_period(
+                                idle_period,
+                                timings.periodic,
+                                timings.periodic_max,
+                            );
                             next_check = Instant::now() + idle_period;
                         } else {
                             match guard.reconcile(apply) {
@@ -1629,7 +2106,7 @@ fn run_loop(
                     }
                 }
             }
-            if !handled {
+            if !handled && !arm.policy_blocked(layout_retry.as_ref()) {
                 match guard.reconcile(apply) {
                     Ok(_) => {
                         failed = false;
@@ -1648,11 +2125,28 @@ fn run_loop(
                         set_status(paths, &mut status, "error", &message, false, false);
                     }
                 }
+            } else if !handled {
+                idle_period =
+                    next_idle_period(idle_period, timings.periodic, timings.periodic_max);
+                next_check = Instant::now() + idle_period;
             }
         }
 
         let now = Instant::now();
-        run_retries(&mut names, layout_retry.as_mut(), &backend, now);
+        let arm_was_blocked = arm.policy_blocked(layout_retry.as_ref());
+        run_retries(
+            &mut names,
+            layout_retry.as_mut(),
+            &mut arm,
+            paths,
+            &timings,
+            &backend,
+            now,
+        );
+        if arm_was_blocked && !arm.policy_blocked(layout_retry.as_ref()) {
+            pending_sync = true;
+            next_check = now;
+        }
         refresh_name_sync(paths, &mut status, &names, layout_retry.as_ref());
         display.update(Card::snapshot_with_name_sync(
             &status,
@@ -1661,8 +2155,7 @@ fn run_loop(
             module_version,
             status.name_sync,
         ));
-        let wake_at = retry_deadline(&names, layout_retry.as_ref())
-            .map_or(next_check, |due| due.min(next_check));
+        let wake_at = wake_deadline(&names, layout_retry.as_ref(), &arm, next_check);
         let remaining = wake_at.saturating_duration_since(now);
         let timeout = remaining.min(timings.wait_slice);
         match Watcher::wait_for(watcher.as_ref(), timeout, wait_mask) {

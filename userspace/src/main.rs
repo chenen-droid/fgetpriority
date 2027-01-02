@@ -27,9 +27,10 @@ use std::time::Duration;
 use sync::{ResolveError, Resolved};
 
 const USAGE: &str =
-    "usage: fgp-sync [--once | --dump | --daemon | --clear | --resume | --status | --status-brief]\n\
+    "usage: fgp-sync [--once | --dump | --daemon | --clear | --resume | --arm | --status | --status-brief]\n\
   --clear   clear the active table and pause daemon management until --resume\n\
   --resume  resume daemon management and apply the current configuration\n\
+  --arm     re-enable kernel hooks after an arming failure (manual recovery)\n\
   --status  read-only diagnostics: daemon state, pause flag, last sync, config summary\n\
   --status-brief  live daemon/kernel and last sync as key=value, no config resolution\n\
   --once    resolve config and apply once (default); routes through a running daemon\n\
@@ -43,6 +44,7 @@ enum Command {
     Daemon,
     Clear,
     Resume,
+    Arm,
     Status,
     StatusBrief,
 }
@@ -57,6 +59,7 @@ fn parse_command(args: &[String]) -> Result<Option<Command>, String> {
             "--daemon" => Command::Daemon,
             "--clear" => Command::Clear,
             "--resume" => Command::Resume,
+            "--arm" => Command::Arm,
             "--status" => Command::Status,
             "--status-brief" => Command::StatusBrief,
             other => return Err(format!("unknown argument: {other}")),
@@ -112,47 +115,103 @@ fn print_dump(resolved: &Resolved) {
     }
 }
 
-fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Result<()> {
+fn remove_arm_attempt(paths: &Paths) {
+    match std::fs::remove_file(paths.arm_attempt()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("fgp-sync: cannot remove arm attempt marker: {e}"),
+    }
+}
+
+fn submit_with(
+    paths: &Paths,
+    manual_arm: bool,
+    pairs: &[policy::Pair],
+    names: &[netlink::NameEntry],
+) -> std::io::Result<()> {
+    let state = netlink::query_state();
+    let old_kernel = matches!(&state, Err(e) if e.kind() == std::io::ErrorKind::Unsupported)
+        || matches!(&state, Ok(state) if !state.abi.aware);
+    let state = state.ok();
+    let armed = state
+        .as_ref()
+        .is_some_and(|state| state.abi.aware && state.abi.armed);
     let blob = match btf::load_blob() {
         Ok(data) => Some(data),
         Err(e) => {
             // Non-RANDSTRUCT kernels may already have the natural layout
             // ready, in which case missing BTF is harmless.
-            let ready = netlink::query_state().is_ok_and(|state| state.zwc.layout_ready);
+            let ready = state
+                .as_ref()
+                .is_some_and(|state| state.zwc.layout_ready);
             if !ready {
                 eprintln!("fgp-sync: kernel layout unavailable: {e}");
             }
             None
         }
     };
-    if let Some(data) = blob.as_ref() {
-        match btf::parse_abi(data) {
-            Ok(abi) => match netlink::submit_abi(&abi, netlink::push_abi) {
-                netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
-                netlink::SubmitStatus::Retryable(message)
-                | netlink::SubmitStatus::Permanent(message) => {
-                    return Err(std::io::Error::other(format!(
-                        "kernel ABI sync failed: {message}"
-                    )));
+    let (layout, abi) = match blob.as_deref() {
+        Some(data) => btf::parse_layout_and_abi(data),
+        None => (None, None),
+    };
+    if !armed && !old_kernel {
+        match abi {
+            Some(abi) => {
+                let boot = state::boot_id().ok_or_else(|| {
+                    std::io::Error::other("kernel hooks inactive: cannot read boot id")
+                })?;
+                if !manual_arm {
+                    if let Some(prev) = paths.arm_attempt_boot() {
+                        if prev != boot {
+                            return Err(std::io::Error::other(
+                                "kernel hooks inactive: previous arming attempt failed (use --arm to retry)",
+                            ));
+                        }
+                    }
                 }
-            },
-            Err(e) => eprintln!("fgp-sync: kernel ABI layout unavailable: {e}"),
+                state::write_atomic(&paths.arm_attempt(), &format!("{boot}\n"))?;
+                let result = netlink::submit_abi(&abi, netlink::push_abi);
+                // SET_ABI returns only after the kernel finished arming
+                // synchronously, so a returned status means we did not hang
+                // or panic during arming. If the process dies inside the
+                // call, the marker stays for the next boot's breaker.
+                remove_arm_attempt(paths);
+                match result {
+                    netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
+                    netlink::SubmitStatus::Retryable(message)
+                    | netlink::SubmitStatus::Permanent(message) => {
+                        return Err(std::io::Error::other(format!(
+                            "kernel ABI sync failed: {message}"
+                        )));
+                    }
+                }
+            }
+            None => {
+                if manual_arm {
+                    return Err(std::io::Error::other("kernel ABI layout unavailable"));
+                }
+                if blob.is_some() {
+                    eprintln!("fgp-sync: kernel ABI layout unavailable: BTF parse failed");
+                }
+            }
         }
-        match btf::parse_layout(data) {
-            Ok(layout) => match netlink::submit_layout(&layout, netlink::push_layout) {
-                netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
-                netlink::SubmitStatus::Retryable(message)
-                | netlink::SubmitStatus::Permanent(message) => {
-                    return Err(std::io::Error::other(format!(
-                        "kernel layout sync failed: {message}"
-                    )));
-                }
-            },
-            Err(e) => {
-                let ready = netlink::query_state().is_ok_and(|state| state.zwc.layout_ready);
-                if !ready {
-                    eprintln!("fgp-sync: kernel layout unavailable: {e}");
-                }
+    }
+    match layout {
+        Some(layout) => match netlink::submit_layout(&layout, netlink::push_layout) {
+            netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
+            netlink::SubmitStatus::Retryable(message)
+            | netlink::SubmitStatus::Permanent(message) => {
+                return Err(std::io::Error::other(format!(
+                    "kernel layout sync failed: {message}"
+                )));
+            }
+        },
+        None => {
+            let ready = state
+                .as_ref()
+                .is_some_and(|state| state.zwc.layout_ready);
+            if !ready && blob.is_some() {
+                eprintln!("fgp-sync: kernel layout unavailable: BTF parse failed");
             }
         }
     }
@@ -166,11 +225,19 @@ fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Resu
     }
 }
 
-fn run_once_direct() -> ExitCode {
+fn submit(
+    paths: &Paths,
+    pairs: &[policy::Pair],
+    names: &[netlink::NameEntry],
+) -> std::io::Result<()> {
+    submit_with(paths, false, pairs, names)
+}
+
+fn run_once_direct(paths: &Paths) -> ExitCode {
     let roots = roots();
     let result = confirm_once(sync::resolve(&roots), CONFIRM, || sync::resolve(&roots));
     match result {
-        Ok(resolved) => match submit(&resolved.pairs, &resolved.names) {
+        Ok(resolved) => match submit(paths, &resolved.pairs, &resolved.names) {
             Ok(()) => {
                 if resolved.is_empty_scope() {
                     eprintln!("fgp-sync: policy cleared (configuration has no scoped apps)");
@@ -190,7 +257,7 @@ fn run_once_direct() -> ExitCode {
         },
         Err(ResolveError::Config(message) | ResolveError::Missing(message)) => {
             eprintln!("fgp-sync: {message}");
-            match submit(&[], &[]) {
+            match submit(paths, &[], &[]) {
                 Ok(()) => {
                     eprintln!("fgp-sync: stale policy cleared");
                     ExitCode::SUCCESS
@@ -203,6 +270,39 @@ fn run_once_direct() -> ExitCode {
         }
         Err(ResolveError::Other(message)) => {
             eprintln!("fgp-sync: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Direct (daemon not running) manual arm: write the crash-safety marker,
+/// send SET_ABI -> SET_LAYOUT -> policy, and clear the marker as soon as
+/// SET_ABI returns (the kernel arms synchronously inside the call).
+fn run_arm_direct(paths: &Paths) -> ExitCode {
+    let roots = roots();
+    let (pairs, names) = if paths.is_paused() {
+        eprintln!("fgp-sync: management is paused; arming only");
+        (Vec::new(), Vec::new())
+    } else {
+        match confirm_once(sync::resolve(&roots), CONFIRM, || sync::resolve(&roots)) {
+            Ok(resolved) => (resolved.pairs, resolved.names),
+            Err(ResolveError::Config(message) | ResolveError::Missing(message)) => {
+                eprintln!("fgp-sync: {message}");
+                (Vec::new(), Vec::new())
+            }
+            Err(ResolveError::Other(message)) => {
+                eprintln!("fgp-sync: {message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    match submit_with(paths, true, &pairs, &names) {
+        Ok(()) => {
+            eprintln!("fgp-sync: kernel hooks armed and policy applied");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("fgp-sync: {e}");
             ExitCode::FAILURE
         }
     }
@@ -238,21 +338,22 @@ fn command_write(paths: &Paths, command: RequestCommand) -> ExitCode {
             eprintln!("fgp-sync: management is paused (use --resume to resume)");
             ExitCode::FAILURE
         }
-        RequestCommand::Once => run_once_direct(),
+        RequestCommand::Once => run_once_direct(paths),
+        RequestCommand::Arm => run_arm_direct(paths),
         RequestCommand::Resume => {
             if let Err(e) = paths.clear_paused() {
                 eprintln!("fgp-sync: cannot clear paused state: {e}");
                 return ExitCode::FAILURE;
             }
             eprintln!("fgp-sync: management resumed (daemon not running; applying once)");
-            run_once_direct()
+            run_once_direct(paths)
         }
         RequestCommand::Clear => {
             if let Err(e) = paths.set_paused() {
                 eprintln!("fgp-sync: cannot persist paused state: {e}");
                 return ExitCode::FAILURE;
             }
-            match submit(&[], &[]) {
+            match submit(paths, &[], &[]) {
                 Ok(()) => {
                     eprintln!(
                         "fgp-sync: policy cleared; management paused (use --resume to resume)"
@@ -443,6 +544,7 @@ fn main() -> ExitCode {
     match command {
         Command::Clear => command_write(&paths, RequestCommand::Clear),
         Command::Resume => command_write(&paths, RequestCommand::Resume),
+        Command::Arm => command_write(&paths, RequestCommand::Arm),
         Command::Status => {
             print_status(&paths);
             ExitCode::SUCCESS

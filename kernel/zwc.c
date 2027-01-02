@@ -138,6 +138,12 @@ static inline bool fgp_zwc_layout_snapshot(struct fgp_zwc_layout *layout)
 
 static struct fgp_raw_plan raw_zwc_plan;
 static struct kprobe *fgp_zwc_kp;
+#ifdef MODULE
+static bool fgp_force_zwc_kp;
+module_param_named(fgp_force_zwc_kp, fgp_force_zwc_kp, bool, 0000);
+MODULE_PARM_DESC(fgp_force_zwc_kp,
+		 "skip raw link_path_walk patching and use the kprobe fallback");
+#endif
 static int (*fgp_zwc_link_path_walk_fn)(const char *name, void *nd);
 static void (*fgp_zwc_take_name_fn)(struct name_snapshot *snap,
 				    struct dentry *dentry);
@@ -1103,6 +1109,12 @@ static int fgp_zwc_init(void)
 		   (typeof(fgp_zwc_link_path_walk_fn))sym.addr);
 	smp_wmb();
 
+#ifdef MODULE
+	if (READ_ONCE(fgp_force_zwc_kp)) {
+		pr_info("zwc: raw hook disabled by module parameter; using kprobe\n");
+		goto kprobe_fallback;
+	}
+#endif
 	fgp_raw_plan_init(&raw_zwc_plan, sym.addr,
 			  fgp_lookup_cfi_jt("link_path_walk", sym.addr),
 			  hook_p);

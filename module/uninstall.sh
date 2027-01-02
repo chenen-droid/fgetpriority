@@ -10,6 +10,7 @@ fi
 # reference module code that rmmod would free. Removal completes on reboot.
 
 MODDIR=${0%/*}
+rm -f "$MODDIR/.arm_attempt" "$MODDIR/.fgp-daemon.log" "$MODDIR/.fgp-daemon.log.prev" 2>/dev/null || true
 if [ -f "$MODDIR/status.sh" ] && [ -f "$MODDIR/.fgp-description" ]; then
 	. "$MODDIR/status.sh"
 	fgp_write_prop --restore || :

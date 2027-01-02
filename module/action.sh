@@ -39,28 +39,61 @@ fi
 
 # These fields are data, never shell statements.
 daemon='' pid='' paused='' kernel='' gen='' count='' apps='' pairs='' updated='' action='' message='' reason='' zwc_mode='' zwc_layout='' kernel_version='' kernel_armed=''
-while IFS='=' read -r key value; do
-	case "$key" in
-		daemon_running) daemon=$value ;;
-		daemon_pid) pid=$value ;;
-		paused) paused=$value ;;
-		kernel_available) kernel=$value ;;
-		kernel_generation) gen=$value ;;
-		kernel_pairs) count=$value ;;
-		zwc_mode) zwc_mode=$value ;;
-		zwc_layout) zwc_layout=$value ;;
-		kernel_version) kernel_version=$value ;;
-		kernel_armed) kernel_armed=$value ;;
-		last_apps) apps=$value ;;
-		last_pairs) pairs=$value ;;
-		last_update_unix) updated=$value ;;
-		last_action) action=$value ;;
-		last_message) message=$value ;;
-		last_clear_reason) reason=$value ;;
-	esac
-done <<EOF
-$result
+parse_brief() {
+	daemon='' pid='' paused='' kernel='' gen='' count='' apps='' pairs='' updated='' action='' message='' reason='' zwc_mode='' zwc_layout='' kernel_version='' kernel_armed=''
+	while IFS='=' read -r key value; do
+		case "$key" in
+			daemon_running) daemon=$value ;;
+			daemon_pid) pid=$value ;;
+			paused) paused=$value ;;
+			kernel_available) kernel=$value ;;
+			kernel_generation) gen=$value ;;
+			kernel_pairs) count=$value ;;
+			zwc_mode) zwc_mode=$value ;;
+			zwc_layout) zwc_layout=$value ;;
+			kernel_version) kernel_version=$value ;;
+			kernel_armed) kernel_armed=$value ;;
+			last_apps) apps=$value ;;
+			last_pairs) pairs=$value ;;
+			last_update_unix) updated=$value ;;
+			last_action) action=$value ;;
+			last_message) message=$value ;;
+			last_clear_reason) reason=$value ;;
+		esac
+	done <<EOF
+$1
 EOF
+}
+parse_brief "$result"
+
+# Capture the circuit-breaker state before --arm may replace the marker with
+# the current boot id.
+arm_stale=0
+arm_prev=
+if [ -f "$MODDIR/.arm_attempt" ]; then
+	arm_prev=$(tr -d '\r\n' < "$MODDIR/.arm_attempt" 2>/dev/null)
+fi
+if [ -n "$arm_prev" ]; then
+	boot_now=$(fgp_boot_id | tr -d '\r\n')
+	if [ "$arm_prev" != "$boot_now" ]; then
+		arm_stale=1
+	fi
+fi
+
+if [ "$kernel" = 1 ] && [ "$kernel_armed" = 0 ] && [ -x "$MODDIR/bin/fgp-sync" ]; then
+	printf '\n'
+	fgp_text '内核 hook 未启用，正在尝试手动启用…' 'Kernel hooks inactive; trying manual arm...'
+	arm_out=$("$MODDIR/bin/fgp-sync" --arm 2>&1)
+	arm_rc=$?
+	if [ -n "$arm_out" ]; then
+		printf '%s\n' "$arm_out"
+	fi
+	if [ "$arm_rc" -eq 0 ]; then
+		if result=$("$MODDIR/bin/fgp-sync" --status-brief 2>/dev/null); then
+			parse_brief "$result"
+		fi
+	fi
+fi
 
 printf '\n'
 fgp_text '【当前状态】' '[Current status]'
@@ -189,10 +222,20 @@ else
 	fgp_diag_advice "$diag"
 fi
 
+if [ "$arm_stale" = 1 ]; then
+	fgp_text '⚠️ 上次启动时内核 hook 启用异常，已进入安全保护状态（自动启用暂停，设备未受影响）；点“执行”可重试启用。' '⚠️ Kernel hook arming failed last boot; automatic arming is paused for safety (device unaffected). Tap Action to retry.'
+fi
+
 if fgp_load_error_current; then
 	printf '\n'
 	fgp_text '【最近一次加载错误】' '[Last load error]'
 	sed -n '/^--- error ---$/,$p' "$MODDIR/.fgp-load-error" 2>/dev/null | tail -n 20
+fi
+
+if [ -s "$MODDIR/.fgp-daemon.log" ]; then
+	printf '\n'
+	fgp_text '【后台同步日志】' '[Daemon log]'
+	tail -n 15 "$MODDIR/.fgp-daemon.log"
 fi
 
 # Oplus (ColorOS) records packages installed via adb/pm in

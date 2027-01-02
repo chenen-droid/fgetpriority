@@ -1161,6 +1161,12 @@ fn cli_rejects_conflicting_or_unknown_modes() {
         Some(Command::Resume)
     );
     assert_eq!(
+        parse_command(&args(&["--arm"])).unwrap(),
+        Some(Command::Arm)
+    );
+    assert!(parse_command(&args(&["--arm", "--once"])).is_err());
+    assert!(parse_command(&args(&["--arm", "--clear"])).is_err());
+    assert_eq!(
         parse_command(&args(&["--status"])).unwrap(),
         Some(Command::Status)
     );
@@ -1217,6 +1223,17 @@ fn state_files_requests_and_status_roundtrip() {
     assert!(state::parse_request("\nclear\n1\n").is_none());
     assert!(state::parse_request("id\nclear\n").is_none());
     assert!(state::parse_request("").is_none());
+
+    let arm_path = paths.request_for("req-arm");
+    state::write_atomic(
+        &arm_path,
+        &state::render_request("req-arm", RequestCommand::Arm, now),
+    )
+    .unwrap();
+    let arm_request = state::parse_request(&fs::read_to_string(&arm_path).unwrap()).unwrap();
+    assert_eq!(arm_request.command, RequestCommand::Arm);
+    assert_eq!(RequestCommand::Arm.as_str(), "arm");
+    fs::remove_file(&arm_path).unwrap();
 
     // Concurrent requests live in separate per-id files and do not overwrite.
     let second_path = paths.request_for("req-2");

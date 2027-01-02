@@ -167,7 +167,6 @@ struct fgp_abi {
 	unsigned int task_signal_off;      /* task_struct.signal */
 	unsigned int signal_thread_head_off; /* signal_struct.thread_head */
 	unsigned int task_flags_off;       /* task_struct.thread_info.flags */
-	unsigned int task_seccomp_mode_off; /* task_struct.seccomp.mode */
 	unsigned int task_pid_off;         /* task_struct.pid */
 	unsigned int task_tgid_off;        /* task_struct.tgid */
 	unsigned int task_comm_off;        /* task_struct.comm */
@@ -175,8 +174,11 @@ struct fgp_abi {
 	unsigned int cred_size;            /* sizeof(struct cred) */
 	unsigned int mm_size;              /* sizeof(struct mm_struct) */
 	unsigned int signal_size;          /* sizeof(struct signal_struct) */
-	unsigned int sender_pid;           /* sender task pid/tgid */
+	unsigned int sender_pid;           /* sender task group id (tgid) */
 	unsigned int sender_uid;           /* sender real uid */
 };
+
+_Static_assert(sizeof(struct fgp_abi) == 22 * 4,
+	       "struct fgp_abi wire layout must stay 88 bytes");
 
 #endif /* __FGP_POLICY_UAPI_H */

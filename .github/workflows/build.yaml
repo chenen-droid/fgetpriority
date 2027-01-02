@@ -131,12 +131,73 @@ jobs:
           fetch-depth: 0
 
       - name: Build for ${{ matrix.kmi }}
+        env:
+          KMI: ${{ matrix.kmi }}
         run: |
+            set -euo pipefail
             cd kernel/
             export KDIR=$KERNEL_SRC
             make -f Makefile.ddk modules
             llvm-strip -d fgetpriority.ko
-            mv fgetpriority.ko ${{ matrix.kmi }}_arm64_fgetpriority.ko
+
+            # Every KMI must carry the BTI ELF property and bti landing pads at
+            # every kernel callback entry (notifier, genl, kprobe, kallsyms,
+            # inode getattr and raw hooks).
+            if command -v llvm-readelf >/dev/null 2>&1; then
+              notes=$(llvm-readelf -n fgetpriority.ko)
+            else
+              notes=$(readelf -n fgetpriority.ko)
+            fi
+            if ! printf '%s\n' "$notes" | grep -qiE 'aarch64 feature:.*bti'; then
+              echo "fgetpriority.ko is missing the BTI ELF property" >&2
+              exit 1
+            fi
+
+            case "$KMI" in
+              android12-5.10|android13-5.10|android13-5.15|android14-5.15|android14-6.1)
+                cb=fgp_find_symbol_cb_mod ;;
+              *)
+                cb=fgp_find_symbol_cb_new ;;
+            esac
+            if command -v llvm-objdump >/dev/null 2>&1; then
+              objdump=llvm-objdump
+            else
+              objdump=objdump
+            fi
+            "$objdump" -d --no-show-raw-insn fgetpriority.ko | awk -v syms="fgp_tosya_module_notify fgp_cmd_reset fgp_cmd_chunk fgp_cmd_commit fgp_cmd_get_state fgp_cmd_set_names fgp_cmd_set_layout fgp_cmd_set_abi kp_find_user_pre fgp_zwc_kp_pre_handler gphook_find_user gphook_commit_creds fgp_hook_link_path_walk $cb fgp_stat_getattr" '
+              /^[0-9a-fA-F]+ </ {
+                name = $2
+                gsub(/[<>:]/, "", name)
+                if (getline <= 0) next
+                exact[name] = $2
+                next
+              }
+              END {
+                n = split(syms, want, " ")
+                fail = 0
+                for (i = 1; i <= n; i++) {
+                  w = want[i]
+                  found = 0
+                  good = 0
+                  for (name in exact) {
+                    if (name == w || index(name, w ".") == 1 || index(name, w "$") == 1) {
+                      found = 1
+                      if (exact[name] == "bti") good = 1
+                    }
+                  }
+                  if (!good) {
+                    if (found)
+                      printf("BTI assertion failed: %s entry is not bti\n", w) > "/dev/stderr"
+                    else
+                      printf("BTI assertion failed: symbol %s not found\n", w) > "/dev/stderr"
+                    fail = 1
+                  }
+                }
+                exit fail
+              }
+            '
+
+            mv fgetpriority.ko "${KMI}_arm64_fgetpriority.ko"
 
       - name: Upload ${{ matrix.kmi }}
         uses: actions/upload-artifact@v7

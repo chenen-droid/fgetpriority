@@ -19,6 +19,16 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Kernel boot id used to tell whether a leftover `.arm_attempt` marker came
+/// from the current boot or from a boot that died while arming hooks.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+pub fn boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 /// versionCode of the installed module package, used to compare against the
 /// version baked into the running kernel module. 0 means unknown/unreadable.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
@@ -63,6 +73,17 @@ impl Paths {
 
     pub fn paused(&self) -> PathBuf {
         self.dir.join("fgp-sync.paused")
+    }
+
+    pub fn arm_attempt(&self) -> PathBuf {
+        self.dir.join(".arm_attempt")
+    }
+
+    pub fn arm_attempt_boot(&self) -> Option<String> {
+        fs::read_to_string(self.arm_attempt())
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
     }
 
     pub fn request_for(&self, id: &str) -> PathBuf {
@@ -149,6 +170,7 @@ pub enum RequestCommand {
     Clear,
     Resume,
     Once,
+    Arm,
 }
 
 impl RequestCommand {
@@ -157,6 +179,7 @@ impl RequestCommand {
             Self::Clear => "clear",
             Self::Resume => "resume",
             Self::Once => "once",
+            Self::Arm => "arm",
         }
     }
 
@@ -165,6 +188,7 @@ impl RequestCommand {
             "clear" => Some(Self::Clear),
             "resume" => Some(Self::Resume),
             "once" => Some(Self::Once),
+            "arm" => Some(Self::Arm),
             _ => None,
         }
     }

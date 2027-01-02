@@ -38,7 +38,7 @@ const ABI_READY: u32 = 1 << 5;
 const ABI_ARMED: u32 = 1 << 6;
 const LAYOUT_LEN_V1: usize = 16;
 const LAYOUT_LEN: usize = 20;
-pub const ABI_LEN: usize = 23 * 4;
+pub const ABI_LEN: usize = 22 * 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ZwcMode {
@@ -251,7 +251,6 @@ pub(crate) fn encode_abi(abi: &Abi, sender_pid: u32, sender_uid: u32) -> Vec<u8>
         abi.task_signal_off,
         abi.signal_thread_head_off,
         abi.task_flags_off,
-        abi.task_seccomp_mode_off,
         abi.task_pid_off,
         abi.task_tgid_off,
         abi.task_comm_off,
@@ -1395,7 +1394,6 @@ mod tests {
             task_signal_off: 0x38,
             signal_thread_head_off: 0x40,
             task_flags_off: 0x0,
-            task_seccomp_mode_off: 0x160,
             task_pid_off: 0x40,
             task_tgid_off: 0x44,
             task_comm_off: 0x48,
@@ -1415,16 +1413,15 @@ mod tests {
         assert_eq!(get_u32(&blob, 4), 0xa00);
         assert_eq!(get_u32(&blob, 8), 0x20);
         assert_eq!(get_u32(&blob, 12), 0x24);
-        assert_eq!(get_u32(&blob, 52), 0x160);
-        assert_eq!(get_u32(&blob, 56), 0x40);
-        assert_eq!(get_u32(&blob, 60), 0x44);
-        assert_eq!(get_u32(&blob, 64), 0x48);
-        assert_eq!(get_u32(&blob, 68), 0x2400);
-        assert_eq!(get_u32(&blob, 72), 0x58);
-        assert_eq!(get_u32(&blob, 76), 0x1a0);
-        assert_eq!(get_u32(&blob, 80), 0x260);
-        assert_eq!(get_u32(&blob, 84), 4321);
-        assert_eq!(get_u32(&blob, 88), 0);
+        assert_eq!(get_u32(&blob, 52), 0x40);
+        assert_eq!(get_u32(&blob, 56), 0x44);
+        assert_eq!(get_u32(&blob, 60), 0x48);
+        assert_eq!(get_u32(&blob, 64), 0x2400);
+        assert_eq!(get_u32(&blob, 68), 0x58);
+        assert_eq!(get_u32(&blob, 72), 0x1a0);
+        assert_eq!(get_u32(&blob, 76), 0x260);
+        assert_eq!(get_u32(&blob, 80), 4321);
+        assert_eq!(get_u32(&blob, 84), 0);
         let msg = encode_command_attr(0x42, FGP_CMD_SET_ABI, FGP_ATTR_ABI, Some(&blob), 103);
         assert_eq!(msg[16], FGP_CMD_SET_ABI);
         assert_eq!(get_u16(&msg, 20) as usize, 4 + ABI_LEN);

@@ -415,12 +415,30 @@ static int fgp_arm_hooks(void)
 
 	if (READ_ONCE(fgp_hooks_armed))
 		return 0;
+	if (!fgp_abi_ready_now())
+		return -EINVAL;
+
+	/* No hook may act on tag state until the final armed store below. */
+	fgp_tag_enable(false);
 
 	hook_ret = getpriority_hook_init();
 	pr_debug("init: ret: %d\n", hook_ret);
 	if (!hook_ret) {
 		fgp_tag_prime();
 	} else {
+#ifdef MODULE
+		if (raw_hooks_residual()) {
+			int exit_ret = getpriority_hook_exit();
+
+			fgp_tag_enable(false);
+			if (raw_hooks_residual()) {
+				pr_err("init: raw hook rollback incomplete (%d/%d); staying unarmed\n",
+				       hook_ret, exit_ret);
+				return hook_ret;
+			}
+			/* Rollback succeeded on retry; continue with kprobe fallback. */
+		}
+#endif
 		pr_warn("init: raw branch patching fail! falling back to kprobes!\n");
 		hook_ret = getpriority_kp_init();
 		if (hook_ret) {
@@ -438,7 +456,12 @@ static int fgp_arm_hooks(void)
 		pr_warn("init: zero-width path guard unavailable: %d\n",
 			zwc_ret);
 
+#ifdef MODULE
+	if (!READ_ONCE(fgp_skip_stat))
+		fgp_stat_init();
+#else
 	fgp_stat_init();
+#endif
 
 	smp_wmb();
 	WRITE_ONCE(fgp_hooks_armed, true);
@@ -451,15 +474,18 @@ static int fgp_apply_user_abi(const struct fgp_abi *wire)
 {
 	int ret;
 
+	/* Module init still owns the ABI state; tell userspace to retry. */
+	if (!READ_ONCE(fgp_init_complete))
+		return -EAGAIN;
 	mutex_lock(&fgp_arm_lock);
+	if (READ_ONCE(fgp_hooks_armed)) {
+		mutex_unlock(&fgp_arm_lock);
+		return 0;
+	}
 	ret = fgp_abi_accept_user(wire);
 	if (ret) {
 		mutex_unlock(&fgp_arm_lock);
 		return ret;
-	}
-	if (READ_ONCE(fgp_hooks_armed)) {
-		mutex_unlock(&fgp_arm_lock);
-		return 0;
 	}
 	if (!fgp_abi_ready_now()) {
 		mutex_unlock(&fgp_arm_lock);
@@ -492,6 +518,12 @@ static int __init fgetpriority_init(void)
 
 	fgp_cache_self_syms();
 
+	/*
+	 * Serialize the initial ABI self-test and arming against a concurrent
+	 * FGP_CMD_SET_ABI: fgp_apply_user_abi() rejects calls with -EAGAIN until
+	 * fgp_init_complete is published below.
+	 */
+	mutex_lock(&fgp_arm_lock);
 	if (fgp_abi_init_selftest()) {
 		ret = fgp_arm_hooks();
 		if (ret) {
@@ -502,6 +534,7 @@ static int __init fgetpriority_init(void)
 				goto keep_loaded;
 			}
 #endif
+			mutex_unlock(&fgp_arm_lock);
 			fgp_policy_exit();
 			fgp_conflict_exit();
 			return ret;
@@ -528,6 +561,8 @@ keep_loaded:;
 	try_module_get(THIS_MODULE);
 	fgp_conflict_hide_self();
 #endif
+	WRITE_ONCE(fgp_init_complete, true);
+	mutex_unlock(&fgp_arm_lock);
 	pr_debug("init: ok!\n");
 	return 0;
 }

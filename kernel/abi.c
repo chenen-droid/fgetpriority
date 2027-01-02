@@ -28,7 +28,6 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
-#include <linux/seccomp.h>
 #include <linux/thread_info.h>
 #include <linux/types.h>
 
@@ -53,7 +52,6 @@ struct fgp_abi_spec {
 	unsigned int task_signal_off;
 	unsigned int signal_thread_head_off;
 	unsigned int task_flags_off;
-	unsigned int task_seccomp_mode_off;
 	unsigned int task_pid_off;
 	unsigned int task_tgid_off;
 	unsigned int task_comm_off;
@@ -63,12 +61,18 @@ struct fgp_abi_spec {
 	unsigned int signal_size;
 };
 
-/* Published once before fgp_hooks_armed becomes true; read-only afterwards. */
+/*
+ * Published once before fgp_hooks_armed becomes true; read-only afterwards.
+ * Deliberately NOT __ro_after_init: deferred arming from SET_ABI runs after
+ * module_init returned, when .data..ro_after_init is already write-protected.
+ */
 static struct fgp_abi_spec fgp_abi;
 static unsigned int fgp_current_abi;
 static bool fgp_abi_ready;
 static bool fgp_abi_required;
 static bool fgp_hooks_armed;
+/* Set at the end of module init; rejects SET_ABI during init. */
+static bool fgp_init_complete;
 static DEFINE_MUTEX(fgp_arm_lock);
 
 /* Defined after all hook implementations in main.c. */
@@ -142,7 +146,6 @@ static bool fgp_abi_spec_ok(const struct fgp_abi_spec *s)
 	    !fgp_abi_list_field(s->task_thread_node_off, s->task_size) ||
 	    !fgp_abi_ptr_field(s->task_signal_off, s->task_size) ||
 	    !fgp_abi_u64_field(s->task_flags_off, s->task_size) ||
-	    !fgp_abi_u32_field(s->task_seccomp_mode_off, s->task_size) ||
 	    !fgp_abi_u32_field(s->task_pid_off, s->task_size) ||
 	    !fgp_abi_u32_field(s->task_tgid_off, s->task_size))
 		return false;
@@ -183,14 +186,14 @@ static bool fgp_abi_comm_ok(const char comm[16])
  * TPIDRRO_EL0) using the given offsets.  Every read goes through
  * copy_from_kernel_nofault, so wrong offsets can only fail the check, never
  * fault the kernel.  The checks cover the process/thread list links, pid,
- * comm, cred uid/fsuid, real_parent, mm args, signal thread list, seccomp
- * mode and thread_info flags.
+ * comm, cred uid/fsuid, real_parent, mm args, signal thread list and
+ * thread_info flags.
  */
 static bool fgp_abi_check_task(const struct fgp_abi_spec *s,
 			       unsigned long cand, bool require_sender,
 			       unsigned int sender_pid, unsigned int sender_uid)
 {
-	u32 pid = 0, tgid = 0, uid = 0, fsuid = 0, seccomp_mode = 0;
+	u32 pid = 0, tgid = 0, uid = 0, fsuid = 0;
 	u64 next = 0, prev = 0, back = 0;
 	u64 cred = 0, real_parent = 0, mm = 0, signal = 0;
 	u64 node_next = 0, node_prev = 0, tasks_node, thread_node;
@@ -203,27 +206,36 @@ static bool fgp_abi_check_task(const struct fgp_abi_spec *s,
 	if (!fgp_abi_kptr(cand))
 		return false;
 
-	/* task_struct.tasks must be a consistent doubly-linked list node. */
-	if (!fgp_abi_read(cand, s->task_tasks_off, &next, sizeof(next)) ||
-	    !fgp_abi_read(cand, s->task_tasks_off + 8u, &prev, sizeof(prev)))
-		return false;
-	if (!fgp_abi_kptr(next) || !fgp_abi_kptr(prev))
-		return false;
-	tasks_node = cand + s->task_tasks_off;
-	if (!fgp_abi_read(next, 8u, &back, sizeof(back)) ||
-	    back != tasks_node)
-		return false;
-	if (!fgp_abi_read(prev, 0u, &back, sizeof(back)) ||
-	    back != tasks_node)
-		return false;
-
 	if (!fgp_abi_read(cand, s->task_pid_off, &pid, sizeof(pid)) ||
 	    !fgp_abi_read(cand, s->task_tgid_off, &tgid, sizeof(tgid)))
 		return false;
 	if (pid == 0 || pid >= 0x400000u || tgid == 0 || tgid >= 0x400000u)
 		return false;
-	if (require_sender && pid != sender_pid && tgid != sender_pid)
+	/* userspace sends getpid() (tgid); accept threads of that process. */
+	if (require_sender && tgid != sender_pid)
 		return false;
+
+	/*
+	 * Only thread-group leaders are linked into the global tasks list;
+	 * non-leader threads have no valid tasks node, so require the
+	 * doubly-linked back-pointers for leaders only.
+	 */
+	if (pid == tgid) {
+		if (!fgp_abi_read(cand, s->task_tasks_off, &next,
+				  sizeof(next)) ||
+		    !fgp_abi_read(cand, s->task_tasks_off + 8u, &prev,
+				  sizeof(prev)))
+			return false;
+		if (!fgp_abi_kptr(next) || !fgp_abi_kptr(prev))
+			return false;
+		tasks_node = cand + s->task_tasks_off;
+		if (!fgp_abi_read(next, 8u, &back, sizeof(back)) ||
+		    back != tasks_node)
+			return false;
+		if (!fgp_abi_read(prev, 0u, &back, sizeof(back)) ||
+		    back != tasks_node)
+			return false;
+	}
 
 	if (!fgp_abi_read(cand, s->task_comm_off, comm, sizeof(comm)) ||
 	    !fgp_abi_comm_ok(comm))
@@ -291,10 +303,6 @@ static bool fgp_abi_check_task(const struct fgp_abi_spec *s,
 	if (!fgp_abi_read(cand, s->task_flags_off, &flags, sizeof(flags)))
 		return false;
 	(void)flags;
-	if (!fgp_abi_read(cand, s->task_seccomp_mode_off, &seccomp_mode,
-			  sizeof(seccomp_mode)) ||
-	    seccomp_mode > 2u)
-		return false;
 	return true;
 }
 
@@ -414,13 +422,6 @@ fgp_task_flags_ptr(struct task_struct *t)
 	return (unsigned long *)fgp_task_field(t, fgp_abi.task_flags_off);
 }
 
-static __always_inline unsigned int
-fgp_task_seccomp_mode(const struct task_struct *t)
-{
-	return READ_ONCE(*(const unsigned int *)fgp_task_field(
-		t, fgp_abi.task_seccomp_mode_off));
-}
-
 static __always_inline struct signal_struct *
 fgp_task_signal(const struct task_struct *t)
 {
@@ -531,8 +532,6 @@ static const struct fgp_abi_spec fgp_compiled_abi_spec = {
 	.signal_thread_head_off = offsetof(struct signal_struct, thread_head),
 	.task_flags_off = offsetof(struct task_struct, thread_info) +
 			  offsetof(struct thread_info, flags),
-	.task_seccomp_mode_off = offsetof(struct task_struct, seccomp) +
-				 offsetof(struct seccomp, mode),
 	.task_pid_off = offsetof(struct task_struct, pid),
 	.task_tgid_off = offsetof(struct task_struct, tgid),
 	.task_comm_off = offsetof(struct task_struct, comm),
@@ -616,7 +615,6 @@ static int fgp_abi_accept_user(const struct fgp_abi *wire)
 	spec.task_signal_off = wire->task_signal_off;
 	spec.signal_thread_head_off = wire->signal_thread_head_off;
 	spec.task_flags_off = wire->task_flags_off;
-	spec.task_seccomp_mode_off = wire->task_seccomp_mode_off;
 	spec.task_pid_off = wire->task_pid_off;
 	spec.task_tgid_off = wire->task_tgid_off;
 	spec.task_comm_off = wire->task_comm_off;
@@ -635,10 +633,6 @@ static int fgp_abi_accept_user(const struct fgp_abi *wire)
 		pr_warn("abi: rejected offsets for sender pid %u uid %u\n",
 			wire->sender_pid, wire->sender_uid);
 		return -EINVAL;
-	}
-	if (READ_ONCE(fgp_hooks_armed)) {
-		/* Already armed with a validated layout; keep it. */
-		return 0;
 	}
 	fgp_abi_store(&spec, abi);
 	WRITE_ONCE(fgp_abi_ready, true);

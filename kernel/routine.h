@@ -12,6 +12,7 @@
 #pragma once
 
 #include <linux/mm.h>
+#include <linux/thread_info.h>
 
 #ifdef MODULE
 /*
@@ -59,7 +60,10 @@ static const int AID_USER_OFFSET = 100000;
  */
 #define FGP_POLICY_UID_MASK_BIT (1u << 30)
 
-#define is_seccomp_enabled() (fgp_task_seccomp_mode(fgp_current()) != 0u)
+static __always_inline bool is_seccomp_enabled(void)
+{
+	return (fgp_task_flags_read(fgp_current()) & (1UL << TIF_SECCOMP)) != 0;
+}
 
 /*
  * Reduce a global kuid to its Android appId.  Multi-user UIDs are reduced

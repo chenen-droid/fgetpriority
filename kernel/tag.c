@@ -227,10 +227,14 @@ void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 	fgp_ti_set_tag_group(cur, 0, true);
 }
 
+#define FGP_TAG_PRIME_MAX_NODES	1000000u
+
 void fgp_tag_prime(void)
 {
 	struct task_struct *task;
 	unsigned int primed = 0;
+	unsigned int nodes = 0;
+	bool truncated = false;
 
 	if (!fgp_tag_active())
 		return;
@@ -244,14 +248,31 @@ void fgp_tag_prime(void)
 		task = fgp_next_task(task);
 		if (!task || task == &init_task)
 			break;
+		if (!fgp_abi_kptr((unsigned long)task) ||
+		    nodes >= FGP_TAG_PRIME_MAX_NODES) {
+			truncated = true;
+			break;
+		}
+		nodes++;
 		head = fgp_signal_thread_head(task);
 		if (!head)
 			continue;
+		if (!fgp_abi_kptr((unsigned long)head)) {
+			truncated = true;
+			break;
+		}
 		for (thread = fgp_thread_first(head); thread;
 		     thread = fgp_thread_next(thread, head)) {
-			const struct cred *cred = fgp_task_cred(thread);
+			const struct cred *cred;
 			unsigned int off;
 
+			if (!fgp_abi_kptr((unsigned long)thread) ||
+			    nodes >= FGP_TAG_PRIME_MAX_NODES) {
+				truncated = true;
+				break;
+			}
+			nodes++;
+			cred = fgp_task_cred(thread);
 			if (!cred)
 				continue;
 			off = fgp_cred_fsuid_val(cred) % 100000u;
@@ -263,8 +284,13 @@ void fgp_tag_prime(void)
 					primed++;
 			}
 		}
+		if (truncated)
+			break;
 	}
 	rcu_read_unlock();
+	if (truncated)
+		pr_warn("tag: task list traversal truncated at %u node(s)\n",
+			nodes);
 	pr_debug("fgetpriority: primed %u task(s) with birth tags\n",
 		 primed);
 }

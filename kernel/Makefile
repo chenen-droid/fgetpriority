@@ -55,3 +55,8 @@ CFLAGS_REMOVE_main.o += -enable-trivial-auto-var-init-zero-knowing-it-will-be-re
 # if cflags can be macro'd, this will be called 'TRUST_ME'
 CFLAGS_main.o += -fno-stack-protector -fno-stack-check
 CFLAGS_REMOVE_main.o += -fsanitize=shadow-call-stack
+
+# Emit BTI landing pads (and PAC-ret) so kernel callbacks into this module
+# (notifier, genl doit, kprobe, kallsyms walk, inode getattr, raw hooks)
+# never hit a Branch Target Exception on kernels with ARM64_BTI_KERNEL.
+CFLAGS_main.o += $(call cc-option, -mbranch-protection=standard)

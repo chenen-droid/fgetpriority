@@ -50,6 +50,11 @@ struct fgp_stat_target {
 };
 
 #define FGP_STAT_MAX_TARGETS 4
+#ifdef MODULE
+static bool fgp_skip_stat;
+module_param_named(fgp_skip_stat, fgp_skip_stat, bool, 0000);
+MODULE_PARM_DESC(fgp_skip_stat, "skip the parent directory stat guard");
+#endif
 static struct fgp_stat_target fgp_stat_targets[FGP_STAT_MAX_TARGETS];
 static unsigned int fgp_stat_target_count;
 static fgp_getattr_t fgp_stat_fallback_getattr;

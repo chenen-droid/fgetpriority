@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Minimal vmlinux BTF reader: extracts private kernel struct offsets used by
-//! the zero-width path guard. `struct nameidata` and `struct dentry` carry
+//! the zero-width path guard and the runtime task/cred/mm/signal ABI used by
+//! the kernel hooks. `struct nameidata` and `struct dentry` carry
 //! `__randomize_layout`, so hardcoded offsets cannot be trusted on randomized
 //! kernels; the kernel only uses the natural layout when RANDSTRUCT is off.
 use std::fs;
@@ -67,15 +68,15 @@ fn name_eq(strings: &[u8], off: u32, expected: &[u8]) -> bool {
     &rest[..end] == expected
 }
 
-/// Read the vmlinux BTF blob once; callers that need both the zero-width
-/// layout and the runtime ABI offsets can parse the same buffer twice.
+/// Read the vmlinux BTF blob once; `parse_layout_and_abi` extracts both the
+/// zero-width layout and the runtime ABI offsets in one pass over the types.
 pub fn load_blob() -> io::Result<Vec<u8>> {
     fs::read(BTF_PATH)
 }
 
 /// Runtime task/cred/mm/signal field offsets consumed by the kernel hooks
 /// (wire layout shared with kernel/fgp_policy_uapi.h `struct fgp_abi`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Abi {
     pub version: u32,
     pub task_cred_off: u32,
@@ -90,7 +91,6 @@ pub struct Abi {
     pub task_signal_off: u32,
     pub signal_thread_head_off: u32,
     pub task_flags_off: u32,
-    pub task_seccomp_mode_off: u32,
     pub task_pid_off: u32,
     pub task_tgid_off: u32,
     pub task_comm_off: u32,
@@ -257,7 +257,6 @@ fn nested_off(
 }
 
 struct BtfView<'a> {
-    data: &'a [u8],
     types_start: usize,
     types_end: usize,
     strings: &'a [u8],
@@ -291,198 +290,37 @@ fn btf_view(data: &[u8]) -> io::Result<BtfView<'_>> {
         return Err(invalid("btf section out of bounds"));
     }
     Ok(BtfView {
-        data,
         types_start,
         types_end,
         strings: &data[strings_start..strings_end],
     })
 }
 
-fn parse_abi_impl(data: &[u8]) -> io::Result<Abi> {
+struct Collected {
+    structs: Vec<StructRec>,
+    paths: Vec<PathRec>,
+    nameidata: Vec<NameidataRec>,
+    dentries: Vec<DentryRec>,
+    modifiers: Vec<u32>,
+}
+
+/// Walk the BTF type table once, collecting every struct definition plus the
+/// path/nameidata/dentry shapes needed by both consumers.
+fn scan_btf(data: &[u8]) -> io::Result<(BtfView<'_>, Collected)> {
     let view = btf_view(data)?;
-    let data = view.data;
-    let types_start = view.types_start;
-    let types_end = view.types_end;
-    let strings = view.strings;
-
     let mut structs: Vec<StructRec> = Vec::new();
-    // Index 0 is reserved for the implicit void type id.
-    let mut modifiers: Vec<u32> = vec![0];
-    let mut pos = types_start;
-
-    while pos < types_end {
-        let rec_end = pos
-            .checked_add(12)
-            .ok_or_else(|| invalid("btf type overflow"))?;
-        if rec_end > types_end {
-            return Err(invalid("btf type record truncated"));
-        }
-        let name_off = u32_at(data, pos).unwrap();
-        let info = u32_at(data, pos + 4).unwrap();
-        let size_type = u32_at(data, pos + 8).unwrap();
-        let kind = (info >> 24) & 0x1f;
-        let vlen = (info & 0xffff) as usize;
-        let kflag = (info >> 31) != 0;
-        let payload = rec_end;
-
-        let extra = match kind {
-            1 => 4,
-            2 => 0,
-            3 => 12,
-            4 | 5 => 12usize
-                .checked_mul(vlen)
-                .ok_or_else(|| invalid("btf vlen overflow"))?,
-            6 => 8usize
-                .checked_mul(vlen)
-                .ok_or_else(|| invalid("btf vlen overflow"))?,
-            7 => 0,
-            BTF_KIND_TYPEDEF | BTF_KIND_VOLATILE | BTF_KIND_CONST | BTF_KIND_RESTRICT
-            | BTF_KIND_TYPE_TAG | 12 => 0,
-            13 => 8usize
-                .checked_mul(vlen)
-                .ok_or_else(|| invalid("btf vlen overflow"))?,
-            14 => 4,
-            15 => 12usize
-                .checked_mul(vlen)
-                .ok_or_else(|| invalid("btf vlen overflow"))?,
-            16 => 0,
-            17 => 4,
-            19 => 12usize
-                .checked_mul(vlen)
-                .ok_or_else(|| invalid("btf vlen overflow"))?,
-            _ => return Err(invalid("unknown btf kind")),
-        };
-        let next = payload
-            .checked_add(extra)
-            .ok_or_else(|| invalid("btf payload overflow"))?;
-        if next > types_end {
-            return Err(invalid("btf payload out of bounds"));
-        }
-
-        let type_id = modifiers.len() as u32;
-        let mod_ref = if kind == BTF_KIND_TYPEDEF
-            || kind == BTF_KIND_VOLATILE
-            || kind == BTF_KIND_CONST
-            || kind == BTF_KIND_RESTRICT
-            || kind == BTF_KIND_TYPE_TAG
-        {
-            size_type
-        } else {
-            0
-        };
-        modifiers.push(mod_ref);
-
-        if (kind == BTF_KIND_STRUCT || kind == BTF_KIND_UNION) && vlen > 0 {
-            let mut fields = Vec::with_capacity(vlen);
-            for i in 0..vlen {
-                let m = payload + i * 12;
-                let m_name = u32_at(data, m).unwrap();
-                let m_type = u32_at(data, m + 4).unwrap();
-                let m_off = u32_at(data, m + 8).unwrap();
-                let bit_off = if kflag { m_off & 0x00ff_ffff } else { m_off };
-                fields.push((m_name, m_type, bit_off / 8));
-            }
-            structs.push(StructRec {
-                id: type_id,
-                name_off,
-                size: size_type,
-                fields,
-            });
-        }
-        pos = next;
-    }
-
-    let task = find_struct(&structs, strings, b"task_struct")?;
-    let cred = find_struct(&structs, strings, b"cred")?;
-    let mm = find_struct(&structs, strings, b"mm_struct")?;
-    let signal = find_struct(&structs, strings, b"signal_struct")?;
-
-    Ok(Abi {
-        version: ABI_VERSION,
-        task_cred_off: struct_off(&structs, strings, &modifiers, task, b"cred")?,
-        cred_uid_off: struct_off(&structs, strings, &modifiers, cred, b"uid")?,
-        cred_fsuid_off: struct_off(&structs, strings, &modifiers, cred, b"fsuid")?,
-        task_real_parent_off: struct_off(&structs, strings, &modifiers, task, b"real_parent")?,
-        task_mm_off: struct_off(&structs, strings, &modifiers, task, b"mm")?,
-        mm_arg_start_off: struct_off(&structs, strings, &modifiers, mm, b"arg_start")?,
-        mm_arg_end_off: struct_off(&structs, strings, &modifiers, mm, b"arg_end")?,
-        task_tasks_off: struct_off(&structs, strings, &modifiers, task, b"tasks")?,
-        task_thread_node_off: struct_off(&structs, strings, &modifiers, task, b"thread_node")?,
-        task_signal_off: struct_off(&structs, strings, &modifiers, task, b"signal")?,
-        signal_thread_head_off: struct_off(&structs, strings, &modifiers, signal, b"thread_head")?,
-        task_flags_off: nested_off(
-            &structs,
-            strings,
-            &modifiers,
-            task,
-            b"thread_info",
-            b"flags",
-        )?,
-        task_seccomp_mode_off: nested_off(
-            &structs,
-            strings,
-            &modifiers,
-            task,
-            b"seccomp",
-            b"mode",
-        )?,
-        task_pid_off: struct_off(&structs, strings, &modifiers, task, b"pid")?,
-        task_tgid_off: struct_off(&structs, strings, &modifiers, task, b"tgid")?,
-        task_comm_off: struct_off(&structs, strings, &modifiers, task, b"comm")?,
-        task_size: task.size,
-        cred_size: cred.size,
-        mm_size: mm.size,
-        signal_size: signal.size,
-    })
-}
-
-/// Parse the runtime ABI field offsets from a vmlinux BTF blob.
-pub fn parse_abi(data: &[u8]) -> io::Result<Abi> {
-    parse_abi_impl(data)
-}
-
-/// Parse a vmlinux BTF blob into the field offsets consumed by the kernel.
-pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
-    if u16_at(data, 0).ok_or_else(|| invalid("btf header truncated"))? != BTF_MAGIC {
-        return Err(invalid("btf magic mismatch"));
-    }
-    let hdr_len = u32_at(data, 4).ok_or_else(|| invalid("btf header truncated"))? as usize;
-    let type_off = u32_at(data, 8).ok_or_else(|| invalid("btf header truncated"))? as usize;
-    let type_len = u32_at(data, 12).ok_or_else(|| invalid("btf header truncated"))? as usize;
-    let str_off = u32_at(data, 16).ok_or_else(|| invalid("btf header truncated"))? as usize;
-    let str_len = u32_at(data, 20).ok_or_else(|| invalid("btf header truncated"))? as usize;
-    if hdr_len < 24 {
-        return Err(invalid("btf header too small"));
-    }
-    let types_start = hdr_len
-        .checked_add(type_off)
-        .ok_or_else(|| invalid("btf type offset overflow"))?;
-    let types_end = types_start
-        .checked_add(type_len)
-        .ok_or_else(|| invalid("btf type length overflow"))?;
-    let strings_start = hdr_len
-        .checked_add(str_off)
-        .ok_or_else(|| invalid("btf string offset overflow"))?;
-    let strings_end = strings_start
-        .checked_add(str_len)
-        .ok_or_else(|| invalid("btf string length overflow"))?;
-    if types_end > data.len() || strings_end > data.len() {
-        return Err(invalid("btf section out of bounds"));
-    }
-    let strings = &data[strings_start..strings_end];
-
     let mut paths: Vec<PathRec> = Vec::new();
     let mut nameidata: Vec<NameidataRec> = Vec::new();
     let mut dentries: Vec<DentryRec> = Vec::new();
     // Index 0 is reserved for the implicit void type id.
     let mut modifiers: Vec<u32> = vec![0];
-    let mut pos = types_start;
+    let mut pos = view.types_start;
 
-    while pos < types_end {
+    while pos < view.types_end {
         let rec_end = pos
             .checked_add(12)
             .ok_or_else(|| invalid("btf type overflow"))?;
-        if rec_end > types_end {
+        if rec_end > view.types_end {
             return Err(invalid("btf type record truncated"));
         }
         let name_off = u32_at(data, pos).unwrap();
@@ -523,7 +361,7 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
         let next = payload
             .checked_add(extra)
             .ok_or_else(|| invalid("btf payload overflow"))?;
-        if next > types_end {
+        if next > view.types_end {
             return Err(invalid("btf payload out of bounds"));
         }
 
@@ -541,6 +379,10 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
         modifiers.push(mod_ref);
 
         if kind == BTF_KIND_STRUCT || kind == BTF_KIND_UNION {
+            let is_path = name_eq(view.strings, name_off, b"path");
+            let is_nameidata = name_eq(view.strings, name_off, b"nameidata");
+            let is_dentry = name_eq(view.strings, name_off, b"dentry");
+            let mut fields = Vec::with_capacity(vlen);
             let mut path = PathRec {
                 id: type_id,
                 dentry_off: None,
@@ -551,43 +393,100 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
                 flags_off: None,
             };
             let mut dentry = DentryRec { parent_off: None };
-            let is_path = name_eq(strings, name_off, b"path");
-            let is_nameidata = name_eq(strings, name_off, b"nameidata");
-            let is_dentry = name_eq(strings, name_off, b"dentry");
-            if is_path || is_nameidata || is_dentry {
-                for i in 0..vlen {
-                    let m = payload + i * 12;
-                    let m_name = u32_at(data, m).unwrap();
-                    let m_type = u32_at(data, m + 4).unwrap();
-                    let m_off = u32_at(data, m + 8).unwrap();
-                    let bit_off = if kflag { m_off & 0x00ff_ffff } else { m_off };
-                    let byte_off = bit_off / 8;
-                    if is_path && name_eq(strings, m_name, b"dentry") {
-                        path.dentry_off = Some(byte_off);
-                    } else if is_nameidata && name_eq(strings, m_name, b"path") {
-                        nd.path_type = Some(m_type);
-                        nd.path_off = Some(byte_off);
-                    } else if is_nameidata && name_eq(strings, m_name, b"flags") {
-                        nd.flags_off = Some(byte_off);
-                    } else if is_dentry && name_eq(strings, m_name, b"d_parent") {
-                        dentry.parent_off = Some(byte_off);
-                    }
+            for i in 0..vlen {
+                let m = payload + i * 12;
+                let m_name = u32_at(data, m).unwrap();
+                let m_type = u32_at(data, m + 4).unwrap();
+                let m_off = u32_at(data, m + 8).unwrap();
+                let bit_off = if kflag { m_off & 0x00ff_ffff } else { m_off };
+                let byte_off = bit_off / 8;
+                fields.push((m_name, m_type, byte_off));
+                if is_path && name_eq(view.strings, m_name, b"dentry") {
+                    path.dentry_off = Some(byte_off);
+                } else if is_nameidata && name_eq(view.strings, m_name, b"path") {
+                    nd.path_type = Some(m_type);
+                    nd.path_off = Some(byte_off);
+                } else if is_nameidata && name_eq(view.strings, m_name, b"flags") {
+                    nd.flags_off = Some(byte_off);
+                } else if is_dentry && name_eq(view.strings, m_name, b"d_parent") {
+                    dentry.parent_off = Some(byte_off);
                 }
-                if is_path {
-                    paths.push(path);
-                } else if is_nameidata {
-                    nameidata.push(nd);
-                } else {
-                    dentries.push(dentry);
-                }
+            }
+            if vlen > 0 {
+                structs.push(StructRec {
+                    id: type_id,
+                    name_off,
+                    size: size_type,
+                    fields,
+                });
+            }
+            if is_path {
+                paths.push(path);
+            } else if is_nameidata {
+                nameidata.push(nd);
+            } else if is_dentry {
+                dentries.push(dentry);
             }
         }
         pos = next;
     }
 
+    Ok((
+        view,
+        Collected {
+            structs,
+            paths,
+            nameidata,
+            dentries,
+            modifiers,
+        },
+    ))
+}
+
+fn extract_abi(view: &BtfView<'_>, c: &Collected) -> io::Result<Abi> {
+    let strings = view.strings;
+    let structs = &c.structs;
+    let modifiers = &c.modifiers;
+    let task = find_struct(structs, strings, b"task_struct")?;
+    let cred = find_struct(structs, strings, b"cred")?;
+    let mm = find_struct(structs, strings, b"mm_struct")?;
+    let signal = find_struct(structs, strings, b"signal_struct")?;
+
+    Ok(Abi {
+        version: ABI_VERSION,
+        task_cred_off: struct_off(structs, strings, modifiers, task, b"cred")?,
+        cred_uid_off: struct_off(structs, strings, modifiers, cred, b"uid")?,
+        cred_fsuid_off: struct_off(structs, strings, modifiers, cred, b"fsuid")?,
+        task_real_parent_off: struct_off(structs, strings, modifiers, task, b"real_parent")?,
+        task_mm_off: struct_off(structs, strings, modifiers, task, b"mm")?,
+        mm_arg_start_off: struct_off(structs, strings, modifiers, mm, b"arg_start")?,
+        mm_arg_end_off: struct_off(structs, strings, modifiers, mm, b"arg_end")?,
+        task_tasks_off: struct_off(structs, strings, modifiers, task, b"tasks")?,
+        task_thread_node_off: struct_off(structs, strings, modifiers, task, b"thread_node")?,
+        task_signal_off: struct_off(structs, strings, modifiers, task, b"signal")?,
+        signal_thread_head_off: struct_off(structs, strings, modifiers, signal, b"thread_head")?,
+        task_flags_off: nested_off(
+            structs,
+            strings,
+            modifiers,
+            task,
+            b"thread_info",
+            b"flags",
+        )?,
+        task_pid_off: struct_off(structs, strings, modifiers, task, b"pid")?,
+        task_tgid_off: struct_off(structs, strings, modifiers, task, b"tgid")?,
+        task_comm_off: struct_off(structs, strings, modifiers, task, b"comm")?,
+        task_size: task.size,
+        cred_size: cred.size,
+        mm_size: mm.size,
+        signal_size: signal.size,
+    })
+}
+
+fn extract_layout(c: &Collected) -> io::Result<Layout> {
     let resolve_struct = |mut id: u32| -> u32 {
         for _ in 0..16 {
-            match modifiers.get(id as usize).copied() {
+            match c.modifiers.get(id as usize).copied() {
                 Some(0) => break,
                 Some(next) => id = next,
                 None => break,
@@ -596,16 +495,18 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
         id
     };
 
-    let nd = nameidata
+    let nd = c
+        .nameidata
         .iter()
         .find(|n| n.path_type.is_some() && n.path_off.is_some() && n.flags_off.is_some())
         .ok_or_else(|| invalid("struct nameidata fields not found in btf"))?;
     let path_type = resolve_struct(nd.path_type.unwrap());
-    let path = paths
+    let path = c
+        .paths
         .iter()
         .find(|p| p.id == path_type && p.dentry_off.is_some())
         .or_else(|| {
-            let mut with_dentry = paths.iter().filter(|p| p.dentry_off.is_some());
+            let mut with_dentry = c.paths.iter().filter(|p| p.dentry_off.is_some());
             let first = with_dentry.next()?;
             if with_dentry.next().is_none() {
                 Some(first)
@@ -614,7 +515,8 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
             }
         })
         .ok_or_else(|| invalid("struct path.dentry not found in btf"))?;
-    let dentry = dentries
+    let dentry = c
+        .dentries
         .iter()
         .find(|d| d.parent_off.is_some())
         .ok_or_else(|| invalid("struct dentry.d_parent not found in btf"))?;
@@ -631,6 +533,32 @@ pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
         dentry_parent_off: dentry.parent_off.unwrap(),
         nameidata_path_off: nd.path_off.unwrap(),
     })
+}
+
+fn parse_both(data: &[u8]) -> io::Result<(io::Result<Layout>, io::Result<Abi>)> {
+    let (view, collected) = scan_btf(data)?;
+    let layout = extract_layout(&collected);
+    let abi = extract_abi(&view, &collected);
+    Ok((layout, abi))
+}
+
+/// Parse the zero-width layout and runtime ABI offsets from one BTF scan.
+/// A failure in either consumer does not discard the other's result.
+pub fn parse_layout_and_abi(data: &[u8]) -> (Option<Layout>, Option<Abi>) {
+    match parse_both(data) {
+        Ok((layout, abi)) => (layout.ok(), abi.ok()),
+        Err(_) => (None, None),
+    }
+}
+
+/// Parse the runtime ABI field offsets from a vmlinux BTF blob.
+pub fn parse_abi(data: &[u8]) -> io::Result<Abi> {
+    parse_both(data)?.1
+}
+
+/// Parse a vmlinux BTF blob into the field offsets consumed by the kernel.
+pub fn parse_layout(data: &[u8]) -> io::Result<Layout> {
+    parse_both(data)?.0
 }
 
 #[cfg(test)]
@@ -777,8 +705,6 @@ mod tests {
             "thread_info",
             "flags",
             "ti_alias",
-            "seccomp",
-            "mode",
             "task_struct",
             "real_parent",
             "mm",
@@ -806,7 +732,6 @@ mod tests {
         if keep("comm") {
             task_fields.push((off["comm"], 0, 0x48 * 8));
         }
-        task_fields.push((off["seccomp"], 6, 0x160 * 8));
         if keep("cred") {
             task_fields.push((off["cred"], 0, 0xa00 * 8));
         }
@@ -840,13 +765,7 @@ mod tests {
         ));
         // type 5: typedef ti_alias -> thread_info (tests modifier resolution)
         types.extend_from_slice(&modifier_rec(BTF_KIND_TYPEDEF, off["ti_alias"], 4));
-        // type 6: struct seccomp
-        types.extend_from_slice(&struct_rec_sized(
-            off["seccomp"],
-            8,
-            &[(off["mode"], 0, 0)],
-        ));
-        // type 7: struct task_struct
+        // type 6: struct task_struct
         types.extend_from_slice(&struct_rec_sized(
             off["task_struct"],
             0x2400,
@@ -871,7 +790,6 @@ mod tests {
         assert_eq!(abi.task_signal_off, 0x38);
         assert_eq!(abi.signal_thread_head_off, 0x40);
         assert_eq!(abi.task_flags_off, 0x0);
-        assert_eq!(abi.task_seccomp_mode_off, 0x160);
         assert_eq!(abi.task_pid_off, 0x40);
         assert_eq!(abi.task_tgid_off, 0x44);
         assert_eq!(abi.task_comm_off, 0x48);
@@ -887,5 +805,170 @@ mod tests {
             let err = parse_abi(&synth_abi(Some(field))).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    fn synth_combined() -> Vec<u8> {
+        let mut s = vec![0u8];
+        let names = [
+            "path",
+            "dentry",
+            "nameidata",
+            "d_parent",
+            "cred",
+            "uid",
+            "fsuid",
+            "mm_struct",
+            "arg_start",
+            "arg_end",
+            "signal_struct",
+            "thread_head",
+            "thread_info",
+            "flags",
+            "task_struct",
+            "real_parent",
+            "mm",
+            "tasks",
+            "thread_node",
+            "signal",
+            "pid",
+            "tgid",
+            "comm",
+        ];
+        let mut off = std::collections::HashMap::new();
+        for name in names {
+            off.insert(name, add_str(&mut s, name));
+        }
+        let mut types = Vec::new();
+        // type 1: struct path
+        types.extend_from_slice(&struct_rec_sized(
+            off["path"],
+            16,
+            &[(0, 0, 0), (off["dentry"], 0, 8 * 8)],
+        ));
+        // type 2: struct nameidata { path at 0x10; flags at 0x38 }
+        types.extend_from_slice(&struct_rec_sized(
+            off["nameidata"],
+            0x40,
+            &[(off["path"], 1, 0x10 * 8), (off["flags"], 0, 0x38 * 8)],
+        ));
+        // type 3: struct dentry { d_parent at 0x20 }
+        types.extend_from_slice(&struct_rec_sized(
+            off["dentry"],
+            0x40,
+            &[(off["d_parent"], 0, 0x20 * 8)],
+        ));
+        // type 4: struct cred
+        types.extend_from_slice(&struct_rec_sized(
+            off["cred"],
+            0x58,
+            &[(off["uid"], 0, 0x20 * 8), (off["fsuid"], 0, 0x24 * 8)],
+        ));
+        // type 5: struct mm_struct
+        types.extend_from_slice(&struct_rec_sized(
+            off["mm_struct"],
+            0x1a0,
+            &[
+                (off["arg_start"], 0, 0x90 * 8),
+                (off["arg_end"], 0, 0x98 * 8),
+            ],
+        ));
+        // type 6: struct signal_struct
+        types.extend_from_slice(&struct_rec_sized(
+            off["signal_struct"],
+            0x260,
+            &[(off["thread_head"], 0, 0x40 * 8)],
+        ));
+        // type 7: struct thread_info
+        types.extend_from_slice(&struct_rec_sized(
+            off["thread_info"],
+            0x20,
+            &[(off["flags"], 0, 0)],
+        ));
+        // type 8: struct task_struct
+        types.extend_from_slice(&struct_rec_sized(
+            off["task_struct"],
+            0x2400,
+            &[
+                (off["thread_info"], 7, 0),
+                (off["real_parent"], 0, 0x8 * 8),
+                (off["mm"], 0, 0x10 * 8),
+                (off["tasks"], 0, 0x20 * 8),
+                (off["thread_node"], 0, 0x30 * 8),
+                (off["signal"], 0, 0x38 * 8),
+                (off["pid"], 0, 0x40 * 8),
+                (off["tgid"], 0, 0x44 * 8),
+                (off["comm"], 0, 0x48 * 8),
+                (off["cred"], 0, 0xa00 * 8),
+            ],
+        ));
+        wrap_btf(&types, &s)
+    }
+
+    #[test]
+    fn combined_parse_matches_separate_results() {
+        let layout_only = synth(true);
+        assert_eq!(
+            parse_layout_and_abi(&layout_only),
+            (Some(parse_layout(&layout_only).unwrap()), None)
+        );
+        let abi_only = synth_abi(None);
+        assert_eq!(
+            parse_layout_and_abi(&abi_only),
+            (None, Some(parse_abi(&abi_only).unwrap()))
+        );
+        let both = synth_combined();
+        let (layout, abi) = parse_layout_and_abi(&both);
+        assert_eq!(layout, Some(parse_layout(&both).unwrap()));
+        assert_eq!(abi, Some(parse_abi(&both).unwrap()));
+        let layout = layout.unwrap();
+        let abi = abi.unwrap();
+        assert_eq!(layout.nameidata_dentry_off, 0x18);
+        assert_eq!(layout.nameidata_flags_off, 0x38);
+        assert_eq!(layout.dentry_parent_off, 0x20);
+        assert_eq!(layout.nameidata_path_off, 0x10);
+        assert_eq!(abi.task_cred_off, 0xa00);
+        assert_eq!(abi.task_comm_off, 0x48);
+        assert_eq!(abi.cred_size, 0x58);
+    }
+
+    #[test]
+    fn field_lookup_flattens_anonymous_members() {
+        let mut strings = vec![0u8];
+        let s_flags = add_str(&mut strings, "flags");
+        let child = StructRec {
+            id: 2,
+            name_off: 0,
+            size: 16,
+            fields: vec![(s_flags, 0, 8)],
+        };
+        let parent = StructRec {
+            id: 1,
+            name_off: 0,
+            size: 32,
+            fields: vec![(0, 2, 16)],
+        };
+        let structs = vec![parent, child];
+        let modifiers = vec![0, 0, 0];
+        assert_eq!(
+            field_lookup(&structs, &strings, &modifiers, &structs[0], b"flags", 0),
+            Some((0, 24))
+        );
+    }
+
+    #[test]
+    fn duplicate_struct_definitions_must_agree() {
+        let mut strings = vec![0u8];
+        let name = add_str(&mut strings, "cred");
+        let field = add_str(&mut strings, "uid");
+        let mk = |id, size| StructRec {
+            id,
+            name_off: name,
+            size,
+            fields: vec![(field, 0, 0)],
+        };
+        let same = [mk(1, 8), mk(2, 8)];
+        assert!(find_struct(&same, &strings, b"cred").is_ok());
+        let conflict = [mk(1, 8), mk(3, 16)];
+        assert!(find_struct(&conflict, &strings, b"cred").is_err());
     }
 }

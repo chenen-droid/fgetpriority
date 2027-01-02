@@ -534,3 +534,302 @@ fn system_flag_failure_keeps_cached_database() {
     assert!(!guard.has_system_flags());
     assert!(guard.entries().iter().all(|entry| !entry.system));
 }
+
+fn arm_test_abi() -> crate::btf::Abi {
+    crate::btf::Abi {
+        version: 1,
+        ..Default::default()
+    }
+}
+
+fn arm_test_state(armed: bool) -> PolicyState {
+    PolicyState {
+        generation: 0,
+        count: 0,
+        zwc: Default::default(),
+        abi: crate::netlink::AbiState {
+            aware: true,
+            required: !armed,
+            ready: true,
+            armed,
+        },
+        version_code: 24,
+        state_version: 2,
+    }
+}
+
+fn arm_test_paths(dir: &TempDir) -> (PathBuf, Paths) {
+    let root = dir.0.join("misc");
+    let config_dir = root.join("hide_my_applist_test");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.json"), r#"{"scope":{}}"#).unwrap();
+    let module_dir = dir.0.join("module");
+    fs::create_dir_all(&module_dir).unwrap();
+    (root, Paths::new(module_dir))
+}
+
+fn wait_until(deadline: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + deadline;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_arm_reply(paths: &Paths, id: &str) -> (bool, String) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result_path = paths.result_for(id);
+    loop {
+        if let Ok(text) = fs::read_to_string(&result_path) {
+            if let Some((reply_id, ok, message)) = state::parse_result(&text) {
+                if reply_id == id {
+                    let _ = fs::remove_file(&result_path);
+                    return (ok, message);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for reply {id}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn armed_startup_skips_set_abi_and_leaves_marker_untouched() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let dir = TempDir::new("arm-armed");
+    let (root, paths) = arm_test_paths(&dir);
+    fs::write(paths.arm_attempt(), "previous-boot-id\n").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let applies = Arc::new(AtomicUsize::new(0));
+    let stop_t = stop.clone();
+    let pushes_t = pushes.clone();
+    let applies_t = applies.clone();
+    let paths_t = paths.clone();
+    let roots = vec![root];
+    let handle = std::thread::spawn(move || {
+        let abi = arm_test_abi();
+        let query = || Ok(arm_test_state(true));
+        let push = |_: &crate::btf::Abi| {
+            pushes_t.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let apply = |_: &[Pair]| {
+            applies_t.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        run_loop_for_test_with_abi(
+            &roots,
+            &paths_t,
+            &stop_t,
+            apply,
+            query,
+            &abi,
+            push,
+            Duration::from_millis(200),
+        )
+    });
+    wait_until(Duration::from_secs(5), "initial policy apply", || {
+        applies.load(Ordering::SeqCst) >= 1
+    });
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+    assert_eq!(pushes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fs::read_to_string(paths.arm_attempt()).unwrap(),
+        "previous-boot-id\n"
+    );
+}
+
+#[test]
+fn delayed_arm_writes_marker_arms_once_and_clears_after_grace() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let dir = TempDir::new("arm-delayed");
+    let (root, paths) = arm_test_paths(&dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let applies = Arc::new(AtomicUsize::new(0));
+    let stop_t = stop.clone();
+    let armed_t = armed.clone();
+    let pushes_t = pushes.clone();
+    let applies_t = applies.clone();
+    let paths_t = paths.clone();
+    let marker_check = paths.clone();
+    let roots = vec![root];
+    let handle = std::thread::spawn(move || {
+        let abi = arm_test_abi();
+        let query_armed = armed_t.clone();
+        let query = move || Ok(arm_test_state(query_armed.load(Ordering::SeqCst)));
+        let push_armed = armed_t.clone();
+        let push = move |_: &crate::btf::Abi| {
+            assert_eq!(
+                marker_check.arm_attempt_boot(),
+                state::boot_id(),
+                "marker must exist with the current boot id before SET_ABI"
+            );
+            pushes_t.fetch_add(1, Ordering::SeqCst);
+            push_armed.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let apply = move |_: &[Pair]| {
+            applies_t.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        run_loop_for_test_with_abi(
+            &roots,
+            &paths_t,
+            &stop_t,
+            apply,
+            query,
+            &abi,
+            push,
+            Duration::from_millis(1200),
+        )
+    });
+    wait_until(Duration::from_secs(5), "SET_ABI once", || {
+        pushes.load(Ordering::SeqCst) >= 1
+    });
+    wait_until(Duration::from_secs(5), "policy apply after arm", || {
+        applies.load(Ordering::SeqCst) >= 1
+    });
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    assert!(paths.arm_attempt_boot().is_some(), "marker kept during grace");
+    wait_until(Duration::from_secs(5), "marker removed after grace", || {
+        paths.arm_attempt_boot().is_none()
+    });
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn stale_arm_marker_blocks_auto_arm_until_manual_request() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let dir = TempDir::new("arm-stale");
+    let (root, paths) = arm_test_paths(&dir);
+    fs::write(paths.arm_attempt(), "stale-boot-id\n").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let applies = Arc::new(AtomicUsize::new(0));
+    let stop_t = stop.clone();
+    let armed_t = armed.clone();
+    let pushes_t = pushes.clone();
+    let applies_t = applies.clone();
+    let paths_t = paths.clone();
+    let roots = vec![root];
+    let handle = std::thread::spawn(move || {
+        let abi = arm_test_abi();
+        let query_armed = armed_t.clone();
+        let query = move || Ok(arm_test_state(query_armed.load(Ordering::SeqCst)));
+        let push_armed = armed_t.clone();
+        let push = move |_: &crate::btf::Abi| {
+            pushes_t.fetch_add(1, Ordering::SeqCst);
+            push_armed.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+        let apply = move |_: &[Pair]| {
+            applies_t.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        run_loop_for_test_with_abi(
+            &roots,
+            &paths_t,
+            &stop_t,
+            apply,
+            query,
+            &abi,
+            push,
+            Duration::from_millis(1200),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(pushes.load(Ordering::SeqCst), 0, "no automatic SET_ABI");
+    assert_eq!(
+        applies.load(Ordering::SeqCst),
+        0,
+        "no policy commit while unarmed"
+    );
+    assert_eq!(
+        fs::read_to_string(paths.arm_attempt()).unwrap(),
+        "stale-boot-id\n"
+    );
+
+    state::write_atomic(
+        &paths.request_for("arm-1"),
+        &state::render_request("arm-1", RequestCommand::Arm, state::now_ms()),
+    )
+    .unwrap();
+    let (ok, message) = wait_arm_reply(&paths, "arm-1");
+    assert!(ok, "{message}");
+    assert!(message.contains("armed"), "{message}");
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    wait_until(Duration::from_secs(5), "policy apply after manual arm", || {
+        applies.load(Ordering::SeqCst) >= 1
+    });
+    wait_until(
+        Duration::from_secs(5),
+        "marker removed after manual arm grace",
+        || paths.arm_attempt_boot().is_none(),
+    );
+    assert_eq!(pushes.load(Ordering::SeqCst), 1);
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn permanent_abi_rejection_removes_marker_and_stops_retries() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let dir = TempDir::new("arm-permanent");
+    let (root, paths) = arm_test_paths(&dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let applies = Arc::new(AtomicUsize::new(0));
+    let stop_t = stop.clone();
+    let pushes_t = pushes.clone();
+    let applies_t = applies.clone();
+    let paths_t = paths.clone();
+    let roots = vec![root];
+    let handle = std::thread::spawn(move || {
+        let abi = arm_test_abi();
+        let query = || Ok(arm_test_state(false));
+        let push = |_: &crate::btf::Abi| {
+            pushes_t.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::from_raw_os_error(22))
+        };
+        let apply = move |_: &[Pair]| {
+            applies_t.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        run_loop_for_test_with_abi(
+            &roots,
+            &paths_t,
+            &stop_t,
+            apply,
+            query,
+            &abi,
+            push,
+            Duration::from_millis(200),
+        )
+    });
+    wait_until(Duration::from_secs(5), "rejected SET_ABI attempt", || {
+        pushes.load(Ordering::SeqCst) >= 1
+    });
+    wait_until(Duration::from_secs(5), "marker removed after rejection", || {
+        paths.arm_attempt_boot().is_none()
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(pushes.load(Ordering::SeqCst), 1, "no retry after -EINVAL");
+    assert_eq!(applies.load(Ordering::SeqCst), 0);
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+}

@@ -100,15 +100,19 @@ else
 	ins_rc=$?
 	ks_out=
 	ks_rc=0
+	# The module removes itself from /proc/modules at the end of a clean init,
+	# so a visible entry after insmod means init did not complete.
+	_visible_residual=0
+	if grep -q '^fgetpriority ' /proc/modules 2>/dev/null; then
+		_visible_residual=1
+	fi
 	# A signal exit (e.g. an Oops killed insmod mid-init) or a module still
-	# registered after a failed insmod means module init did not complete
-	# cleanly. Retrying via ksud would run init again on top of a half-loaded
-	# module and can repeat a crash; report the failure instead.
+	# registered after insmod means module init did not complete cleanly.
+	# Retrying via ksud would run init again on top of a half-loaded module
+	# and can repeat a crash; report the failure instead.
 	_unsafe_fail=0
-	if [ "$ins_rc" -ne 0 ]; then
-		if [ "$ins_rc" -gt 128 ] || grep -q '^fgetpriority ' /proc/modules 2>/dev/null; then
-			_unsafe_fail=1
-		fi
+	if [ "$_visible_residual" = 1 ] || { [ "$ins_rc" -ne 0 ] && [ "$ins_rc" -gt 128 ]; }; then
+		_unsafe_fail=1
 	fi
 	if [ "$_unsafe_fail" = 1 ]; then
 		fgp_write_load_error "load" "$ins_rc" "insmod rc=$ins_rc (not retried: signal exit or module still registered): $ins_out
@@ -159,8 +163,11 @@ kernel netlink state unavailable after load"
 	[ -n "$BOOT_ID" ] && printf '%s\n' "$BOOT_ID" > "$MARKER"
 fi
 
-rm -f "$MODDIR/.fgp-sync.log" 2>/dev/null
-"$SYNC" --daemon >/dev/null 2>&1 &
+LOG="$MODDIR/.fgp-daemon.log"
+if [ -f "$LOG" ]; then
+	mv -f "$LOG" "$LOG.prev" 2>/dev/null || true
+fi
+( ulimit -f 1024 2>/dev/null || true; exec "$SYNC" --daemon ) >>"$LOG" 2>&1 &
 sync_pid=$!
 # Catch early exec/linker failures without a resident supervisor.
 sleep 1
