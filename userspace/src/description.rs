@@ -24,6 +24,7 @@ enum KernelMark {
     Good,
     Legacy,
     Mismatch,
+    Inactive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +86,9 @@ impl Card {
         let kernel = match observed {
             None => KernelMark::Unverified,
             Some(state) => {
-                if state.state_version < 2 || state.version_code == 0 {
+                if state.abi.aware && !state.abi.armed {
+                    KernelMark::Inactive
+                } else if state.state_version < 2 || state.version_code == 0 {
                     KernelMark::Legacy
                 } else if expected_version != 0 && state.version_code != expected_version {
                     KernelMark::Mismatch
@@ -119,6 +122,8 @@ impl Card {
             KernelMark::Legacy => "⚠️Kernel old",
             KernelMark::Mismatch if zh => "⚠️内核版本不符",
             KernelMark::Mismatch => "⚠️Kernel version mismatch",
+            KernelMark::Inactive if zh => "⚠️内核未启用",
+            KernelMark::Inactive => "⚠️Kernel inactive",
             KernelMark::Unverified if zh => "⚠️内核",
             KernelMark::Unverified => "⚠️Kernel",
         }
@@ -329,6 +334,7 @@ mod tests {
             generation: 7,
             count,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 20,
             state_version: 2,
         })
@@ -440,6 +446,7 @@ mod tests {
                 generation: 7,
                 count: 187,
                 zwc: ZwcState { mode, layout_ready },
+                abi: Default::default(),
                 version_code: 20,
                 state_version: 2,
             })
@@ -490,6 +497,7 @@ mod tests {
             generation: 7,
             count: 187,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         };
@@ -565,6 +573,7 @@ mod tests {
                 generation,
                 count: 187,
                 zwc: Default::default(),
+                abi: Default::default(),
                 version_code: 20,
                 state_version: 2,
             };

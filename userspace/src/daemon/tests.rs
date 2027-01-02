@@ -118,6 +118,7 @@ fn only_confirmed_results_update_names() {
         },
         query: &|| unreachable!(),
         layout: None,
+        abi: None,
         watch_builds: None,
     };
     let mut guard = Guard::default();
@@ -181,6 +182,7 @@ fn failed_policy_never_publishes_names_and_failed_names_are_not_cached() {
         },
         query: &|| unreachable!(),
         layout: None,
+        abi: None,
         watch_builds: None,
     };
     let mut guard = Guard::default();
@@ -214,6 +216,7 @@ fn failed_names_retry_with_backoff_until_success() {
         },
         query: &|| unreachable!(),
         layout: None,
+        abi: None,
         watch_builds: None,
     };
     let mut names = NameTable::default();
@@ -256,7 +259,7 @@ fn failed_layout_push_retries_until_success() {
         dentry_parent_off: 24,
         nameidata_path_off: 0,
     };
-    let mut retry = LayoutRetry::new(&layout, &push);
+    let mut retry = LayoutRetry::new(Some((&layout, &push)), None);
     let t0 = Instant::now();
     assert_eq!(retry.flush(t0), NameSync::Degraded);
     assert_eq!(attempts.get(), 1);
@@ -318,6 +321,7 @@ fn failed_sync_retries_back_off_and_keep_watcher() {
             names: &|_| Ok(()),
             query: &|| Err(io::ErrorKind::Unsupported.into()),
             layout: None,
+            abi: None,
             watch_builds: Some(&builds_thread),
         };
         run_loop(
@@ -417,6 +421,7 @@ fn permanent_name_failures_block_and_produce_failed_reply() {
             },
             query: &|| unreachable!(),
             layout: None,
+            abi: None,
             watch_builds: None,
         };
         let mut names = NameTable::default();
@@ -460,6 +465,7 @@ fn unsupported_name_table_is_not_degraded() {
         names: &|_| Err(io::Error::new(io::ErrorKind::Unsupported, "old kernel")),
         query: &|| unreachable!(),
         layout: None,
+        abi: None,
         watch_builds: None,
     };
     let mut names = NameTable::default();

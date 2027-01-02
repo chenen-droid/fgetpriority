@@ -113,22 +113,46 @@ fn print_dump(resolved: &Resolved) {
 }
 
 fn submit(pairs: &[policy::Pair], names: &[netlink::NameEntry]) -> std::io::Result<()> {
-    match btf::load_layout() {
-        Ok(layout) => match netlink::submit_layout(&layout, netlink::push_layout) {
-            netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
-            netlink::SubmitStatus::Retryable(message)
-            | netlink::SubmitStatus::Permanent(message) => {
-                return Err(std::io::Error::other(format!(
-                    "kernel layout sync failed: {message}"
-                )));
-            }
-        },
+    let blob = match btf::load_blob() {
+        Ok(data) => Some(data),
         Err(e) => {
             // Non-RANDSTRUCT kernels may already have the natural layout
             // ready, in which case missing BTF is harmless.
             let ready = netlink::query_state().is_ok_and(|state| state.zwc.layout_ready);
             if !ready {
                 eprintln!("fgp-sync: kernel layout unavailable: {e}");
+            }
+            None
+        }
+    };
+    if let Some(data) = blob.as_ref() {
+        match btf::parse_abi(data) {
+            Ok(abi) => match netlink::submit_abi(&abi, netlink::push_abi) {
+                netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
+                netlink::SubmitStatus::Retryable(message)
+                | netlink::SubmitStatus::Permanent(message) => {
+                    return Err(std::io::Error::other(format!(
+                        "kernel ABI sync failed: {message}"
+                    )));
+                }
+            },
+            Err(e) => eprintln!("fgp-sync: kernel ABI layout unavailable: {e}"),
+        }
+        match btf::parse_layout(data) {
+            Ok(layout) => match netlink::submit_layout(&layout, netlink::push_layout) {
+                netlink::SubmitStatus::Ok | netlink::SubmitStatus::Unsupported => {}
+                netlink::SubmitStatus::Retryable(message)
+                | netlink::SubmitStatus::Permanent(message) => {
+                    return Err(std::io::Error::other(format!(
+                        "kernel layout sync failed: {message}"
+                    )));
+                }
+            },
+            Err(e) => {
+                let ready = netlink::query_state().is_ok_and(|state| state.zwc.layout_ready);
+                if !ready {
+                    eprintln!("fgp-sync: kernel layout unavailable: {e}");
+                }
             }
         }
     }
@@ -271,6 +295,9 @@ fn brief_status(paths: &Paths, kernel: Option<netlink::PolicyState>) -> String {
             writeln!(out, "kernel_version={}", state.version_code).unwrap();
         } else {
             out.push_str("kernel_version=unknown\n");
+        }
+        if state.abi.aware {
+            writeln!(out, "kernel_armed={}", u8::from(state.abi.armed)).unwrap();
         }
     }
     let last = state::Status::read(paths);

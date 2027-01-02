@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Generic netlink upload of the kernel policy table (wire format in
 //! kernel/fgp_policy_uapi.h).
-use crate::btf::Layout;
+use crate::btf::{Abi, Layout};
 use crate::policy::Pair;
 
 pub const APP_UID_MIN: u32 = 10000;
@@ -16,6 +16,7 @@ const GENL_VERSION: u8 = 1;
 const FGP_ATTR_BLOB: u16 = 1;
 const FGP_ATTR_STATE: u16 = 2;
 const FGP_ATTR_LAYOUT: u16 = 3;
+const FGP_ATTR_ABI: u16 = 4;
 const FGP_CMD_RESET: u8 = 1;
 const FGP_CMD_CHUNK: u8 = 2;
 const FGP_CMD_COMMIT: u8 = 3;
@@ -23,6 +24,7 @@ const FGP_CMD_COMMIT: u8 = 3;
 const FGP_CMD_GET_STATE: u8 = 4;
 const FGP_CMD_SET_NAMES: u8 = 5;
 const FGP_CMD_SET_LAYOUT: u8 = 6;
+const FGP_CMD_SET_ABI: u8 = 7;
 const STATE_LEN_LEGACY: usize = 16;
 const STATE_LEN: usize = 24;
 const ZWC_LAYOUT_READY: u32 = 1;
@@ -30,8 +32,13 @@ const ZWC_MODE_SHIFT: u32 = 1;
 const ZWC_MODE_OFF: u32 = 1;
 const ZWC_MODE_RAW: u32 = 2;
 const ZWC_MODE_KPROBE: u32 = 3;
+const ABI_AWARE: u32 = 1 << 3;
+const ABI_REQUIRED: u32 = 1 << 4;
+const ABI_READY: u32 = 1 << 5;
+const ABI_ARMED: u32 = 1 << 6;
 const LAYOUT_LEN_V1: usize = 16;
 const LAYOUT_LEN: usize = 20;
+pub const ABI_LEN: usize = 23 * 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ZwcMode {
@@ -78,10 +85,30 @@ impl ZwcState {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AbiState {
+    pub aware: bool,
+    pub required: bool,
+    pub ready: bool,
+    pub armed: bool,
+}
+
+impl AbiState {
+    fn from_reserved(value: u32) -> Self {
+        Self {
+            aware: value & ABI_AWARE != 0,
+            required: value & ABI_REQUIRED != 0,
+            ready: value & ABI_READY != 0,
+            armed: value & ABI_ARMED != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyState {
     pub generation: u64,
     pub count: u32,
     pub zwc: ZwcState,
+    pub abi: AbiState,
     /// module.prop versionCode baked into the running kernel module; 0 means
     /// the kernel is too old to report it (or was built without module.prop).
     pub version_code: u32,
@@ -209,6 +236,39 @@ fn legacy_layout(layout: &Layout) -> Layout {
     }
 }
 
+pub(crate) fn encode_abi(abi: &Abi, sender_pid: u32, sender_uid: u32) -> Vec<u8> {
+    let fields = [
+        abi.version,
+        abi.task_cred_off,
+        abi.cred_uid_off,
+        abi.cred_fsuid_off,
+        abi.task_real_parent_off,
+        abi.task_mm_off,
+        abi.mm_arg_start_off,
+        abi.mm_arg_end_off,
+        abi.task_tasks_off,
+        abi.task_thread_node_off,
+        abi.task_signal_off,
+        abi.signal_thread_head_off,
+        abi.task_flags_off,
+        abi.task_seccomp_mode_off,
+        abi.task_pid_off,
+        abi.task_tgid_off,
+        abi.task_comm_off,
+        abi.task_size,
+        abi.cred_size,
+        abi.mm_size,
+        abi.signal_size,
+        sender_pid,
+        sender_uid,
+    ];
+    let mut out = Vec::with_capacity(ABI_LEN);
+    for value in fields {
+        out.extend_from_slice(&value.to_ne_bytes());
+    }
+    out
+}
+
 fn parse_family_id(reply: &[u8]) -> Option<u16> {
     let mut off = 0;
     while reply.len() - off >= NLMSG_HDRLEN {
@@ -322,6 +382,7 @@ fn parse_state_reply(reply: &[u8], family: u16, seq: u32) -> Result<Option<Polic
                         generation,
                         count,
                         zwc: ZwcState::from_reserved(reserved),
+                        abi: AbiState::from_reserved(reserved),
                         version_code,
                         state_version,
                     }));
@@ -458,6 +519,31 @@ pub fn submit_layout(
                 Err(e) => submit_error(e),
             }
         }
+        Err(e) => submit_error(e),
+    }
+}
+
+/// Kernels before SET_ABI return -EOPNOTSUPP for the unknown command (or
+/// -EINVAL on a few generic netlink variants); treat only EOPNOTSUPP as
+/// "old kernel" so a bad offset payload (-EINVAL) stays a permanent error.
+fn abi_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    cfg!(any(target_os = "linux", target_os = "android"))
+        && err.raw_os_error() == Some(95) // EOPNOTSUPP
+}
+
+/// Runtime ABI offsets are optional on older kernels: an old kernel rejects
+/// the new command as unsupported and keeps its existing behavior.  Invalid
+/// payloads/kernel -EINVAL are permanent; transport errors retry with backoff.
+pub fn submit_abi(
+    abi: &Abi,
+    write: impl FnOnce(&Abi) -> std::io::Result<()>,
+) -> SubmitStatus {
+    match write(abi) {
+        Ok(()) => SubmitStatus::Ok,
+        Err(e) if abi_unsupported(&e) => SubmitStatus::Unsupported,
         Err(e) => submit_error(e),
     }
 }
@@ -637,13 +723,19 @@ mod socket {
     }
 
     // Keep retryable transport failures recognizable after adding context.
+    // Kernel errno replies are returned unchanged so callers can still see
+    // raw_os_error() (EINVAL/EOPNOTSUPP classification).
     fn transport_error(context: &str, err: io::Error) -> io::Error {
-        let kind = if is_retryable(&err) {
-            io::ErrorKind::ConnectionAborted
-        } else {
-            err.kind()
-        };
-        io::Error::new(kind, format!("{context}: {err}"))
+        if is_retryable(&err) {
+            return io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("{context}: {err}"),
+            );
+        }
+        if err.raw_os_error().is_some() {
+            return err;
+        }
+        io::Error::new(err.kind(), format!("{context}: {err}"))
     }
 
     /// Persistent generic netlink connection with a cached family id and
@@ -775,6 +867,21 @@ mod socket {
             })
         }
 
+        pub fn push_abi(&mut self, abi: &Abi) -> io::Result<()> {
+            let pid = unsafe { libc::getpid() } as u32;
+            let uid = unsafe { libc::getuid() } as u32;
+            let data = encode_abi(abi, pid, uid);
+            self.retrying(|client| {
+                client.connect()?;
+                client.request_attr(
+                    FGP_CMD_SET_ABI,
+                    FGP_ATTR_ABI,
+                    Some(&data),
+                    "set abi failed",
+                )
+            })
+        }
+
         pub fn query_state(&mut self) -> io::Result<PolicyState> {
             self.retrying(|client| client.try_query_state())
         }
@@ -833,6 +940,10 @@ mod socket {
         Client::new().push_layout(layout)
     }
 
+    pub fn push_abi(abi: &Abi) -> io::Result<()> {
+        Client::new().push_abi(abi)
+    }
+
     pub fn query_state() -> io::Result<PolicyState> {
         Client::new().query_state()
     }
@@ -857,6 +968,9 @@ mod socket {
         pub fn push_layout(&mut self, _: &Layout) -> std::io::Result<()> {
             panic!("test reached live push_layout")
         }
+        pub fn push_abi(&mut self, _: &Abi) -> std::io::Result<()> {
+            panic!("test reached live push_abi")
+        }
         pub fn query_state(&mut self) -> std::io::Result<PolicyState> {
             panic!("test reached live query_state")
         }
@@ -870,13 +984,16 @@ mod socket {
     pub fn push_layout(_: &Layout) -> std::io::Result<()> {
         panic!("test reached live push_layout")
     }
+    pub fn push_abi(_: &Abi) -> std::io::Result<()> {
+        panic!("test reached live push_abi")
+    }
     pub fn query_state() -> std::io::Result<PolicyState> {
         panic!("test reached live query_state")
     }
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-pub use socket::{push_layout, push_names, push_policy, query_state, Client};
+pub use socket::{push_abi, push_layout, push_names, push_policy, query_state, Client};
 
 #[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_names(_names: &[NameEntry]) -> std::io::Result<()> {
@@ -904,6 +1021,14 @@ pub fn query_state() -> std::io::Result<PolicyState> {
 
 #[cfg(not(any(test, target_os = "linux", target_os = "android")))]
 pub fn push_layout(_layout: &Layout) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "generic netlink requires Linux or Android",
+    ))
+}
+
+#[cfg(not(any(test, target_os = "linux", target_os = "android")))]
+pub fn push_abi(_abi: &Abi) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "generic netlink requires Linux or Android",
@@ -1015,6 +1140,7 @@ mod tests {
                     mode: ZwcMode::Raw,
                     layout_ready: true,
                 },
+                abi: AbiState::default(),
                 version_code: 0,
                 state_version: 0,
             }))
@@ -1026,6 +1152,7 @@ mod tests {
                 generation: 9,
                 count: 187,
                 zwc: ZwcState::default(),
+                abi: AbiState::default(),
                 version_code: 0,
                 state_version: 0,
             }))
@@ -1040,10 +1167,31 @@ mod tests {
                     mode: ZwcMode::Kprobe,
                     layout_ready: false,
                 },
+                abi: AbiState::default(),
                 version_code: 0,
                 state_version: 0,
             }))
         );
+        // Runtime ABI flags live in the same reserved word.
+        let abi_bits = ABI_AWARE | ABI_REQUIRED | ABI_READY | ABI_ARMED;
+        reply[36..40].copy_from_slice(&abi_bits.to_ne_bytes());
+        assert_eq!(
+            parse_state_reply(&reply, 0x42, 7),
+            Ok(Some(PolicyState {
+                generation: 9,
+                count: 187,
+                zwc: ZwcState::default(),
+                abi: AbiState {
+                    aware: true,
+                    required: true,
+                    ready: true,
+                    armed: true,
+                },
+                version_code: 0,
+                state_version: 0,
+            }))
+        );
+        reply[36..40].copy_from_slice(&5u32.to_ne_bytes());
         // Extended 24-byte reply carries version_code/state_version.
         let mut ext = vec![0u8; 48];
         put_header(&mut ext, 48, 0x42, 0, 9);
@@ -1065,6 +1213,7 @@ mod tests {
                     mode: ZwcMode::Raw,
                     layout_ready: true,
                 },
+                abi: AbiState::default(),
                 version_code: 20,
                 state_version: 2,
             }))
@@ -1229,5 +1378,94 @@ mod tests {
         assert_eq!(reset_blob(16), 16u32.to_ne_bytes());
         assert!(CHUNK_BYTES % 8 == 0);
         assert!(MAX_BYTES == MAX_PAIRS * 8);
+    }
+
+    fn sample_abi() -> Abi {
+        Abi {
+            version: 1,
+            task_cred_off: 0xa00,
+            cred_uid_off: 0x20,
+            cred_fsuid_off: 0x24,
+            task_real_parent_off: 0x8,
+            task_mm_off: 0x10,
+            mm_arg_start_off: 0x90,
+            mm_arg_end_off: 0x98,
+            task_tasks_off: 0x20,
+            task_thread_node_off: 0x30,
+            task_signal_off: 0x38,
+            signal_thread_head_off: 0x40,
+            task_flags_off: 0x0,
+            task_seccomp_mode_off: 0x160,
+            task_pid_off: 0x40,
+            task_tgid_off: 0x44,
+            task_comm_off: 0x48,
+            task_size: 0x2400,
+            cred_size: 0x58,
+            mm_size: 0x1a0,
+            signal_size: 0x260,
+        }
+    }
+
+    #[test]
+    fn encodes_abi_fields_in_wire_order() {
+        let abi = sample_abi();
+        let blob = encode_abi(&abi, 4321, 0);
+        assert_eq!(blob.len(), ABI_LEN);
+        assert_eq!(get_u32(&blob, 0), 1);
+        assert_eq!(get_u32(&blob, 4), 0xa00);
+        assert_eq!(get_u32(&blob, 8), 0x20);
+        assert_eq!(get_u32(&blob, 12), 0x24);
+        assert_eq!(get_u32(&blob, 52), 0x160);
+        assert_eq!(get_u32(&blob, 56), 0x40);
+        assert_eq!(get_u32(&blob, 60), 0x44);
+        assert_eq!(get_u32(&blob, 64), 0x48);
+        assert_eq!(get_u32(&blob, 68), 0x2400);
+        assert_eq!(get_u32(&blob, 72), 0x58);
+        assert_eq!(get_u32(&blob, 76), 0x1a0);
+        assert_eq!(get_u32(&blob, 80), 0x260);
+        assert_eq!(get_u32(&blob, 84), 4321);
+        assert_eq!(get_u32(&blob, 88), 0);
+        let msg = encode_command_attr(0x42, FGP_CMD_SET_ABI, FGP_ATTR_ABI, Some(&blob), 103);
+        assert_eq!(msg[16], FGP_CMD_SET_ABI);
+        assert_eq!(get_u16(&msg, 20) as usize, 4 + ABI_LEN);
+        assert_eq!(get_u16(&msg, 22), FGP_ATTR_ABI);
+        assert_eq!(&msg[24..24 + ABI_LEN], &blob[..]);
+    }
+
+    #[test]
+    fn submit_abi_classifies_old_kernel_and_rejections() {
+        let abi = sample_abi();
+        assert_eq!(submit_abi(&abi, |_| Ok(())), SubmitStatus::Ok);
+        assert_eq!(
+            submit_abi(&abi, |_| Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "old"
+            ))),
+            SubmitStatus::Unsupported
+        );
+        assert!(matches!(
+            submit_abi(&abi, |_| Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad"
+            ))),
+            SubmitStatus::Permanent(_)
+        ));
+        assert!(matches!(
+            submit_abi(&abi, |_| Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "temporary"
+            ))),
+            SubmitStatus::Retryable(_)
+        ));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            submit_abi(&abi, |_| Err(std::io::Error::from_raw_os_error(95))),
+            SubmitStatus::Unsupported
+        );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(matches!(
+            submit_abi(&abi, |_| Err(std::io::Error::from_raw_os_error(22))),
+            SubmitStatus::Permanent(_)
+        ));
     }
 }

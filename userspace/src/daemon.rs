@@ -130,6 +130,10 @@ struct Backend<'a> {
         &'a crate::btf::Layout,
         &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
     )>,
+    abi: Option<(
+        &'a crate::btf::Abi,
+        &'a dyn Fn(&crate::btf::Abi) -> io::Result<()>,
+    )>,
     #[cfg(test)]
     watch_builds: Option<&'a std::sync::atomic::AtomicUsize>,
 }
@@ -149,6 +153,7 @@ pub(crate) fn run_loop_for_test(
             names: &|_| Ok(()),
             query: &|| Err(io::ErrorKind::Unsupported.into()),
             layout: None,
+            abi: None,
             #[cfg(test)]
             watch_builds: None,
         },
@@ -175,6 +180,7 @@ pub(crate) fn run_loop_for_test_with_query(
             names: &|_| Ok(()),
             query: &query,
             layout: None,
+            abi: None,
             #[cfg(test)]
             watch_builds: None,
         },
@@ -414,9 +420,8 @@ impl NameTable {
     }
 }
 
-struct LayoutRetry<'a> {
-    layout: &'a crate::btf::Layout,
-    push: &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
+struct SetupStep<'a, T> {
+    value: Option<(&'a T, &'a dyn Fn(&T) -> io::Result<()>)>,
     pending: bool,
     retry_after: Option<Instant>,
     retry_delay: Duration,
@@ -425,15 +430,11 @@ struct LayoutRetry<'a> {
     error: Option<String>,
 }
 
-impl<'a> LayoutRetry<'a> {
-    fn new(
-        layout: &'a crate::btf::Layout,
-        push: &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
-    ) -> Self {
+impl<'a, T> SetupStep<'a, T> {
+    fn new(value: Option<(&'a T, &'a dyn Fn(&T) -> io::Result<()>)>) -> Self {
         Self {
-            layout,
-            push,
-            pending: true,
+            value,
+            pending: value.is_some(),
             retry_after: None,
             retry_delay: RETRY,
             blocked: None,
@@ -442,19 +443,36 @@ impl<'a> LayoutRetry<'a> {
         }
     }
 
-    fn flush(&mut self, now: Instant) -> NameSync {
-        if !self.pending {
-            return self.health;
+    fn due(&self, now: Instant) -> bool {
+        self.value.is_some()
+            && self.pending
+            && self.blocked.is_none()
+            && self.retry_after.is_none_or(|due| now >= due)
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        if self.pending && self.blocked.is_none() {
+            self.retry_after
+        } else {
+            None
         }
-        if self.blocked.is_some() {
-            return NameSync::Degraded;
-        }
-        if self.retry_after.is_some_and(|due| now < due) {
-            return NameSync::Degraded;
-        }
-        let layout = self.layout;
-        let push = self.push;
-        match netlink::submit_layout(layout, |layout| push(layout)) {
+    }
+
+    fn is_degraded(&self) -> bool {
+        self.health == NameSync::Degraded
+    }
+
+    fn is_unsupported(&self) -> bool {
+        self.health == NameSync::Unsupported
+    }
+
+    fn record(
+        &mut self,
+        label: &str,
+        now: Instant,
+        status: netlink::SubmitStatus,
+    ) -> NameSync {
+        match status {
             netlink::SubmitStatus::Ok => {
                 self.pending = false;
                 self.retry_after = None;
@@ -470,14 +488,14 @@ impl<'a> LayoutRetry<'a> {
                 self.error = None;
             }
             netlink::SubmitStatus::Permanent(message) => {
-                eprintln!("fgp-sync: kernel layout sync blocked: {message}");
+                eprintln!("fgp-sync: kernel {label} sync blocked: {message}");
                 self.blocked = Some(message.clone());
                 self.retry_after = None;
                 self.health = NameSync::Degraded;
                 self.error = Some(message);
             }
             netlink::SubmitStatus::Retryable(message) => {
-                eprintln!("fgp-sync: kernel layout sync failed, retrying: {message}");
+                eprintln!("fgp-sync: kernel {label} sync failed, retrying: {message}");
                 self.retry_after = Some(now + self.retry_delay);
                 self.retry_delay = next_retry_delay(self.retry_delay);
                 self.health = NameSync::Degraded;
@@ -486,21 +504,74 @@ impl<'a> LayoutRetry<'a> {
         }
         self.health
     }
+}
+
+struct LayoutRetry<'a> {
+    layout: SetupStep<'a, crate::btf::Layout>,
+    abi: SetupStep<'a, crate::btf::Abi>,
+}
+
+impl<'a> LayoutRetry<'a> {
+    fn new(
+        layout: Option<(
+            &'a crate::btf::Layout,
+            &'a dyn Fn(&crate::btf::Layout) -> io::Result<()>,
+        )>,
+        abi: Option<(
+            &'a crate::btf::Abi,
+            &'a dyn Fn(&crate::btf::Abi) -> io::Result<()>,
+        )>,
+    ) -> Self {
+        Self {
+            layout: SetupStep::new(layout),
+            abi: SetupStep::new(abi),
+        }
+    }
+
+    fn flush(&mut self, now: Instant) -> NameSync {
+        // The ABI must reach the kernel before policy commits; layout offsets
+        // only affect the zero-width guard, so send it first.
+        if self.abi.due(now) {
+            if let Some((abi, push)) = self.abi.value {
+                let status = netlink::submit_abi(abi, |abi| push(abi));
+                self.abi.record("ABI", now, status);
+            }
+        }
+        if self.layout.due(now) {
+            if let Some((layout, push)) = self.layout.value {
+                let status = netlink::submit_layout(layout, |layout| push(layout));
+                self.layout.record("layout", now, status);
+            }
+        }
+        self.health()
+    }
 
     fn next_due(&self) -> Option<Instant> {
-        if self.pending && self.blocked.is_none() {
-            self.retry_after
-        } else {
-            None
+        match (self.abi.next_due(), self.layout.next_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
     fn health(&self) -> NameSync {
-        self.health
+        if self.layout.is_degraded() || self.abi.is_degraded() {
+            NameSync::Degraded
+        } else if self.layout.is_unsupported() || self.abi.is_unsupported() {
+            NameSync::Unsupported
+        } else {
+            NameSync::Ok
+        }
     }
 
-    fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    fn errors(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        if let Some(error) = self.abi.error.as_deref() {
+            out.push(("abi", error));
+        }
+        if let Some(error) = self.layout.error.as_deref() {
+            out.push(("layout", error));
+        }
+        out
     }
 }
 
@@ -545,11 +616,8 @@ fn name_layout_failure(names: &NameTable, layout: Option<&LayoutRetry<'_>>) -> O
         ));
     }
     if let Some(layout) = layout {
-        if layout.health() == NameSync::Degraded {
-            parts.push(format!(
-                "layout sync failed: {}",
-                layout.error().unwrap_or("unknown error")
-            ));
+        for (label, error) in layout.errors() {
+            parts.push(format!("{label} sync failed: {error}"));
         }
     }
     if parts.is_empty() {
@@ -879,8 +947,8 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
     };
     let signals = install_signals()?;
     let mut client = netlink::Client::new();
-    let layout = match crate::btf::load_layout() {
-        Ok(layout) => Some(layout),
+    let blob = match crate::btf::load_blob() {
+        Ok(data) => Some(data),
         Err(e) => {
             // Non-RANDSTRUCT kernels may already have the natural layout
             // ready, in which case missing BTF is harmless.
@@ -893,9 +961,36 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             None
         }
     };
+    let layout = match blob.as_ref() {
+        Some(data) => match crate::btf::parse_layout(data) {
+            Ok(layout) => Some(layout),
+            Err(e) => {
+                let ready = client
+                    .query_state()
+                    .is_ok_and(|state| state.zwc.layout_ready);
+                if !ready {
+                    eprintln!("fgp-sync: kernel layout unavailable: {e}");
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let abi = match blob.as_ref() {
+        Some(data) => match crate::btf::parse_abi(data) {
+            Ok(abi) => Some(abi),
+            Err(e) => {
+                eprintln!("fgp-sync: kernel ABI layout unavailable: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let client = RefCell::new(client);
     let push_layout = |layout: &crate::btf::Layout| client.borrow_mut().push_layout(layout);
     let push_layout: &dyn Fn(&crate::btf::Layout) -> io::Result<()> = &push_layout;
+    let push_abi = |abi: &crate::btf::Abi| client.borrow_mut().push_abi(abi);
+    let push_abi: &dyn Fn(&crate::btf::Abi) -> io::Result<()> = &push_abi;
     let result = run_loop(
         roots,
         paths,
@@ -904,6 +999,7 @@ fn run_inner(roots: &[PathBuf], paths: &Paths) -> io::Result<()> {
             names: &|names| client.borrow_mut().push_names(names),
             query: &|| client.borrow_mut().query_state(),
             layout: layout.as_ref().map(|layout| (layout, push_layout)),
+            abi: abi.as_ref().map(|abi| (abi, push_abi)),
             #[cfg(test)]
             watch_builds: None,
         },
@@ -927,13 +1023,12 @@ fn run_loop(
     let query = backend.query;
     let module_version = state::module_version_code(paths);
     let mut names = NameTable::default();
-    let mut layout_retry = backend
-        .layout
-        .map(|(layout, push)| LayoutRetry::new(layout, push));
+    let mut layout_retry = (backend.layout.is_some() || backend.abi.is_some())
+        .then(|| LayoutRetry::new(backend.layout, backend.abi));
     purge_control_files(paths);
     let _pid_guard = PidGuard::create(&paths.pid())?;
-    // Send the layout before the first policy/name sync so the kernel never
-    // runs with guessed natural offsets on a kernel that has real BTF.
+    // Send the runtime ABI and layout before the first policy/name sync so
+    // the kernel never arms hooks with guessed offsets.
     if let Some(layout) = layout_retry.as_mut() {
         layout.flush(Instant::now());
     }

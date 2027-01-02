@@ -100,7 +100,25 @@ else
 	ins_rc=$?
 	ks_out=
 	ks_rc=0
+	# A signal exit (e.g. an Oops killed insmod mid-init) or a module still
+	# registered after a failed insmod means module init did not complete
+	# cleanly. Retrying via ksud would run init again on top of a half-loaded
+	# module and can repeat a crash; report the failure instead.
+	_unsafe_fail=0
 	if [ "$ins_rc" -ne 0 ]; then
+		if [ "$ins_rc" -gt 128 ] || grep -q '^fgetpriority ' /proc/modules 2>/dev/null; then
+			_unsafe_fail=1
+		fi
+	fi
+	if [ "$_unsafe_fail" = 1 ]; then
+		fgp_write_load_error "load" "$ins_rc" "insmod rc=$ins_rc (not retried: signal exit or module still registered): $ins_out
+ksud insmod skipped to avoid repeating a failed module init"
+		_fgp_key=$(fgp_load_error_key)
+		[ -n "$_fgp_key" ] || _fgp_key=load_failed
+		fgp_publish_kernel_error "$_fgp_key"
+		echo "fgetpriority: kernel module load failed: $ins_out" >&2
+		exit 1
+	elif [ "$ins_rc" -ne 0 ]; then
 		if command -v ksud >/dev/null 2>&1; then
 			if [ -n "$addr" ]; then
 				ks_out=$(ksud insmod "$KO" kallsyms_lookup_name_fn="$addr" 2>&1)

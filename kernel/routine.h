@@ -59,11 +59,7 @@ static const int AID_USER_OFFSET = 100000;
  */
 #define FGP_POLICY_UID_MASK_BIT (1u << 30)
 
-#ifdef TIF_SECCOMP
-#define is_seccomp_enabled() test_thread_flag(TIF_SECCOMP)
-#else
-#define is_seccomp_enabled() (!!current->seccomp.mode)
-#endif
+#define is_seccomp_enabled() (fgp_task_seccomp_mode(fgp_current()) != 0u)
 
 /*
  * Reduce a global kuid to its Android appId.  Multi-user UIDs are reduced
@@ -95,9 +91,9 @@ static __always_inline int getpriority_isolated_owner_appid(void)
 	int owner = 0;
 
 	rcu_read_lock();
-	parent = rcu_dereference(current->real_parent);
+	parent = fgp_task_real_parent(fgp_current());
 	if (parent) {
-		int parent_uid = task_uid(parent).val;
+		int parent_uid = fgp_task_uid_val(parent);
 		int parent_appid = getpriority_normalize_appid(parent_uid);
 
 		if (parent_appid >= MIN_APP_PROCESS_UID &&
@@ -119,15 +115,15 @@ static __always_inline int getpriority_isolated_owner_appid(void)
 static __always_inline int getpriority_cmdline_appid(void)
 {
 	char buf[64];
-	struct mm_struct *mm = current->mm;
+	struct mm_struct *mm = fgp_task_mm(fgp_current());
 	unsigned long start, end;
 	size_t len;
 	int i;
 
 	if (!mm)
 		return 0;
-	start = READ_ONCE(mm->arg_start);
-	end = READ_ONCE(mm->arg_end);
+	start = fgp_mm_arg_start(mm);
+	end = fgp_mm_arg_end(mm);
 	if (!start || end <= start)
 		return 0;
 	len = (size_t)(end - start);
@@ -195,7 +191,7 @@ static __always_inline int getpriority_caller_appid(int caller_uid)
  */
 static __always_inline unsigned int fgp_getpriority_replacement(int who)
 {
-	int caller_uid = current_uid().val;
+	int caller_uid = fgp_task_uid_val(fgp_current());
 	unsigned int target = (unsigned int)who;
 	int caller_appid = getpriority_caller_appid(caller_uid);
 	int target_appid;

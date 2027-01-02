@@ -15,6 +15,7 @@ enum {
 	FGP_ATTR_BLOB,
 	FGP_ATTR_STATE,
 	FGP_ATTR_LAYOUT,
+	FGP_ATTR_ABI,
 	__FGP_ATTR_MAX,
 };
 #define FGP_ATTR_MAX (__FGP_ATTR_MAX - 1)
@@ -27,6 +28,7 @@ enum {
 	FGP_CMD_GET_STATE,
 	FGP_CMD_SET_NAMES,
 	FGP_CMD_SET_LAYOUT,
+	FGP_CMD_SET_ABI,
 	__FGP_CMD_MAX,
 };
 #define FGP_CMD_MAX (__FGP_CMD_MAX - 1)
@@ -86,6 +88,19 @@ struct fgp_state {
 #define FGP_ZWC_MODE_KPROBE	3u
 
 /*
+ * fgp_state.reserved flags for the runtime kernel ABI adaptation.  A kernel
+ * that understands these bits always sets FGP_STATE_ABI_AWARE, so userspace
+ * can tell an old kernel (no flags) from a new one that has not armed its
+ * hooks yet.  FGP_STATE_ABI_REQUIRED means the compile-time task layout did
+ * not match the running kernel and userspace must upload FGP_CMD_SET_ABI
+ * before hooks can be armed.
+ */
+#define FGP_STATE_ABI_AWARE	(1u << 3)
+#define FGP_STATE_ABI_REQUIRED	(1u << 4)
+#define FGP_STATE_ABI_READY	(1u << 5)
+#define FGP_STATE_HOOKS_ARMED	(1u << 6)
+
+/*
  * FGP_CMD_SET_NAMES blob: a sequence of records
  *   struct fgp_name_rec { u32 appid; u16 name_len; u16 flags; char name[]; }
  * used to map an isolated process's package name back to its owner appId and
@@ -122,6 +137,46 @@ struct fgp_layout {
 	unsigned int nameidata_flags_off;  /* nd->flags */
 	unsigned int dentry_parent_off;    /* dentry->d_parent */
 	unsigned int nameidata_path_off;   /* nd->path (version 2+) */
+};
+
+/*
+ * FGP_CMD_SET_ABI payload: runtime offsets of the task/cred/mm/signal fields
+ * the hooks read.  The compile-time offsets come from the DDK headers of a
+ * KMI, but vendor kernels of the same KMI can have a different layout (and
+ * 6.18 moved 'current' to TPIDRRO_EL0 after 6.18.32).  Userspace resolves
+ * these from /sys/kernel/btf/vmlinux and sends them together with its own
+ * pid/uid; the kernel picks the register that yields a task_struct matching
+ * that pid/uid and validates every offset before arming any hook.
+ *
+ * All offsets are byte offsets.  The *_size fields are sizeof() of the
+ * corresponding structure so the kernel can reject out-of-bounds offsets.
+ */
+#define FGP_ABI_VERSION 1u
+
+struct fgp_abi {
+	unsigned int version;
+	unsigned int task_cred_off;        /* task_struct.cred */
+	unsigned int cred_uid_off;         /* cred.uid */
+	unsigned int cred_fsuid_off;       /* cred.fsuid */
+	unsigned int task_real_parent_off; /* task_struct.real_parent */
+	unsigned int task_mm_off;          /* task_struct.mm */
+	unsigned int mm_arg_start_off;     /* mm_struct.arg_start */
+	unsigned int mm_arg_end_off;       /* mm_struct.arg_end */
+	unsigned int task_tasks_off;       /* task_struct.tasks */
+	unsigned int task_thread_node_off; /* task_struct.thread_node */
+	unsigned int task_signal_off;      /* task_struct.signal */
+	unsigned int signal_thread_head_off; /* signal_struct.thread_head */
+	unsigned int task_flags_off;       /* task_struct.thread_info.flags */
+	unsigned int task_seccomp_mode_off; /* task_struct.seccomp.mode */
+	unsigned int task_pid_off;         /* task_struct.pid */
+	unsigned int task_tgid_off;        /* task_struct.tgid */
+	unsigned int task_comm_off;        /* task_struct.comm */
+	unsigned int task_size;            /* sizeof(struct task_struct) */
+	unsigned int cred_size;            /* sizeof(struct cred) */
+	unsigned int mm_size;              /* sizeof(struct mm_struct) */
+	unsigned int signal_size;          /* sizeof(struct signal_struct) */
+	unsigned int sender_pid;           /* sender task pid/tgid */
+	unsigned int sender_uid;           /* sender real uid */
 };
 
 #endif /* __FGP_POLICY_UAPI_H */

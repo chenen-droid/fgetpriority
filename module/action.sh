@@ -38,7 +38,7 @@ elif ! result=$("$MODDIR/bin/fgp-sync" --status-brief 2>/dev/null); then
 fi
 
 # These fields are data, never shell statements.
-daemon='' pid='' paused='' kernel='' gen='' count='' apps='' pairs='' updated='' action='' message='' reason='' zwc_mode='' zwc_layout='' kernel_version=''
+daemon='' pid='' paused='' kernel='' gen='' count='' apps='' pairs='' updated='' action='' message='' reason='' zwc_mode='' zwc_layout='' kernel_version='' kernel_armed=''
 while IFS='=' read -r key value; do
 	case "$key" in
 		daemon_running) daemon=$value ;;
@@ -50,6 +50,7 @@ while IFS='=' read -r key value; do
 		zwc_mode) zwc_mode=$value ;;
 		zwc_layout) zwc_layout=$value ;;
 		kernel_version) kernel_version=$value ;;
+		kernel_armed) kernel_armed=$value ;;
 		last_apps) apps=$value ;;
 		last_pairs) pairs=$value ;;
 		last_update_unix) updated=$value ;;
@@ -74,6 +75,9 @@ fi
 if [ "$paused" = 1 ]; then fgp_text '⏸️ 已手动暂停' '⏸️ Manually paused'; fi
 if [ "$kernel" = 1 ]; then
 	fgp_text '✅ 内核通信正常' '✅ Kernel reachable'
+	if [ "$kernel_armed" = 0 ]; then
+		fgp_text '⚠️ 内核 hook 未启用（运行时 ABI 未就绪）' '⚠️ Kernel hooks inactive (runtime ABI pending)'
+	fi
 	fgp_text "内核规则表  $count 对规则 · Generation $gen" "Kernel table  $count pairs · Generation $gen"
 else
 	fgp_text '⚠️ 无法查询内核状态' '⚠️ Kernel state unavailable'

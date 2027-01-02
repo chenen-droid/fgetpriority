@@ -7,6 +7,9 @@
  * isolated child waiting for its owner app).  The tag is inherited across
  * fork, so descendants keep the identity of the app that created them even
  * after their UID becomes an isolated uid.
+ *
+ * All task_struct / thread_info / cred and thread list accesses go through
+ * the runtime ABI offsets in abi.c.
  */
 #include <linux/atomic.h>
 #include <linux/cred.h>
@@ -44,7 +47,7 @@ bool fgp_tag_active(void)
 
 static unsigned long fgp_ti_flags(struct task_struct *t)
 {
-	return READ_ONCE(task_thread_info(t)->flags);
+	return fgp_task_flags_read(t);
 }
 
 static unsigned int fgp_ti_tag(struct task_struct *t)
@@ -61,7 +64,7 @@ static bool fgp_ti_pending(struct task_struct *t)
 static bool fgp_ti_set_tag_one(struct task_struct *t, unsigned int tag,
 			       bool overwrite)
 {
-	unsigned long *p = &task_thread_info(t)->flags;
+	unsigned long *p = fgp_task_flags_ptr(t);
 	unsigned long old, next;
 
 	do {
@@ -77,7 +80,7 @@ static bool fgp_ti_set_tag_one(struct task_struct *t, unsigned int tag,
 
 static bool fgp_ti_mark_pending_one(struct task_struct *t, bool overwrite)
 {
-	unsigned long *p = &task_thread_info(t)->flags;
+	unsigned long *p = fgp_task_flags_ptr(t);
 	unsigned long old, next;
 
 	do {
@@ -94,11 +97,16 @@ static bool fgp_ti_mark_pending_one(struct task_struct *t, bool overwrite)
 static void fgp_ti_set_tag_group(struct task_struct *t, unsigned int tag,
 				 bool overwrite)
 {
+	struct list_head *head;
 	struct task_struct *thread;
 
 	fgp_ti_set_tag_one(t, tag, overwrite);
+	head = fgp_signal_thread_head(t);
+	if (!head)
+		return;
 	rcu_read_lock();
-	for_each_thread(t, thread) {
+	for (thread = fgp_thread_first(head); thread;
+	     thread = fgp_thread_next(thread, head)) {
 		if (thread != t)
 			fgp_ti_set_tag_one(thread, tag, overwrite);
 	}
@@ -107,11 +115,16 @@ static void fgp_ti_set_tag_group(struct task_struct *t, unsigned int tag,
 
 static bool fgp_ti_mark_pending_group(struct task_struct *t, bool overwrite)
 {
+	struct list_head *head;
 	struct task_struct *thread;
 	bool marked = fgp_ti_mark_pending_one(t, overwrite);
 
+	head = fgp_signal_thread_head(t);
+	if (!head)
+		return marked;
 	rcu_read_lock();
-	for_each_thread(t, thread) {
+	for (thread = fgp_thread_first(head); thread;
+	     thread = fgp_thread_next(thread, head)) {
 		if (thread != t && fgp_ti_mark_pending_one(thread, overwrite))
 			marked = true;
 	}
@@ -121,7 +134,7 @@ static bool fgp_ti_mark_pending_group(struct task_struct *t, bool overwrite)
 
 static bool fgp_ti_name_one(struct task_struct *t, unsigned int tag)
 {
-	unsigned long *p = &task_thread_info(t)->flags;
+	unsigned long *p = fgp_task_flags_ptr(t);
 	unsigned long old, next;
 
 	do {
@@ -137,16 +150,18 @@ static bool fgp_ti_name_one(struct task_struct *t, unsigned int tag)
 
 unsigned int fgp_tag_current(void)
 {
-	return fgp_ti_tag(current);
+	return fgp_ti_tag(fgp_current());
 }
 
 bool fgp_tag_is_pending(void)
 {
-	return fgp_ti_pending(current);
+	return fgp_ti_pending(fgp_current());
 }
 
 void fgp_tag_name_pending(unsigned int appid)
 {
+	struct task_struct *cur;
+	struct list_head *head;
 	struct task_struct *thread;
 	unsigned int tag;
 
@@ -154,10 +169,15 @@ void fgp_tag_name_pending(unsigned int appid)
 		return;
 	tag = appid - FGP_APP_MIN + 1u;
 
-	fgp_ti_name_one(current, tag);
+	cur = fgp_current();
+	fgp_ti_name_one(cur, tag);
+	head = fgp_signal_thread_head(cur);
+	if (!head)
+		return;
 	rcu_read_lock();
-	for_each_thread(current, thread) {
-		if (thread != current)
+	for (thread = fgp_thread_first(head); thread;
+	     thread = fgp_thread_next(thread, head)) {
+		if (thread != cur)
 			fgp_ti_name_one(thread, tag);
 	}
 	rcu_read_unlock();
@@ -165,12 +185,14 @@ void fgp_tag_name_pending(unsigned int appid)
 
 void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 {
+	struct task_struct *cur;
 	unsigned int old_off = old_uid % 100000u;
 	unsigned int new_off = new_uid % 100000u;
 	unsigned int tag_now;
 
 	if (!fgp_tag_active())
 		return;
+	cur = fgp_current();
 
 	if (new_off >= FGP_ISOLATED_START && new_off <= FGP_ISOLATED_END) {
 		/*
@@ -181,7 +203,7 @@ void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 		 * inherited tag and is not marked pending.
 		 */
 		if (old_off < FGP_APP_MIN)
-			fgp_ti_mark_pending_group(current, old_uid == 0u);
+			fgp_ti_mark_pending_group(cur, old_uid == 0u);
 		return;
 	}
 
@@ -190,11 +212,11 @@ void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 
 		if (old_off >= FGP_APP_MIN)
 			return;
-		tag_now = fgp_ti_tag(current);
+		tag_now = fgp_ti_tag(cur);
 		if (tag_now && old_uid != 0u)
 			return;
 		app = new_off % FGP_APP_SPAN;
-		fgp_ti_set_tag_group(current, app + 1u, true);
+		fgp_ti_set_tag_group(cur, app + 1u, true);
 		return;
 	}
 
@@ -202,7 +224,7 @@ void fgp_tag_after_commit(unsigned int old_uid, unsigned int new_uid)
 	 * Dropping to a non-app identity (e.g. fsuid back to 0) must not leave
 	 * an inherited birth tag behind.
 	 */
-	fgp_ti_set_tag_group(current, 0, true);
+	fgp_ti_set_tag_group(cur, 0, true);
 }
 
 void fgp_tag_prime(void)
@@ -214,16 +236,25 @@ void fgp_tag_prime(void)
 		return;
 
 	rcu_read_lock();
-	for_each_process(task) {
+	task = &init_task;
+	for (;;) {
+		struct list_head *head;
 		struct task_struct *thread;
 
-		for_each_thread(task, thread) {
-			const struct cred *cred = __task_cred(thread);
+		task = fgp_next_task(task);
+		if (!task || task == &init_task)
+			break;
+		head = fgp_signal_thread_head(task);
+		if (!head)
+			continue;
+		for (thread = fgp_thread_first(head); thread;
+		     thread = fgp_thread_next(thread, head)) {
+			const struct cred *cred = fgp_task_cred(thread);
 			unsigned int off;
 
 			if (!cred)
 				continue;
-			off = (unsigned int)__kuid_val(cred->fsuid) % 100000u;
+			off = fgp_cred_fsuid_val(cred) % 100000u;
 			if (off >= FGP_APP_MIN && off < FGP_DOMAIN_END &&
 			    fgp_ti_tag(thread) == 0) {
 				unsigned int app = off % FGP_APP_SPAN;

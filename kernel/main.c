@@ -351,6 +351,7 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 
 #include "arch.h"
 #include "arm64_branch_patch.h"
+#include "abi.c"
 #include "conflict.c"
 #include "policy.c"
 #include "tag.c"
@@ -359,6 +360,74 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "routine_kp.c"
 #include "zwc.c"
 #include "stat_guard.c"
+
+/*
+ * Arm every hook after the runtime task layout/current ABI has been
+ * validated.  Hooks installed here check fgp_hooks_armed and forward to the
+ * native function until the final store below, so a partially installed or
+ * concurrently entered hook can never use unvalidated offsets.
+ */
+static int fgp_arm_hooks(void)
+{
+	int hook_ret;
+	int zwc_ret;
+
+	if (READ_ONCE(fgp_hooks_armed))
+		return 0;
+
+	hook_ret = getpriority_hook_init();
+	pr_debug("init: ret: %d\n", hook_ret);
+	if (!hook_ret) {
+		fgp_tag_prime();
+	} else {
+		pr_warn("init: raw branch patching fail! falling back to kprobes!\n");
+		hook_ret = getpriority_kp_init();
+		if (hook_ret) {
+			pr_err("init: kp fallback failed! ret: %d\n",
+			       hook_ret);
+			fgp_tag_enable(false);
+			getpriority_hook_exit();
+			getpriority_kp_exit();
+			return hook_ret;
+		}
+	}
+
+	zwc_ret = fgp_zwc_init();
+	if (zwc_ret)
+		pr_warn("init: zero-width path guard unavailable: %d\n",
+			zwc_ret);
+
+	fgp_stat_init();
+
+	smp_wmb();
+	WRITE_ONCE(fgp_hooks_armed, true);
+	pr_info("init: hooks armed (current=%s)\n",
+		fgp_abi_current_name(READ_ONCE(fgp_current_abi)));
+	return 0;
+}
+
+static int fgp_apply_user_abi(const struct fgp_abi *wire)
+{
+	int ret;
+
+	mutex_lock(&fgp_arm_lock);
+	ret = fgp_abi_accept_user(wire);
+	if (ret) {
+		mutex_unlock(&fgp_arm_lock);
+		return ret;
+	}
+	if (READ_ONCE(fgp_hooks_armed)) {
+		mutex_unlock(&fgp_arm_lock);
+		return 0;
+	}
+	if (!fgp_abi_ready_now()) {
+		mutex_unlock(&fgp_arm_lock);
+		return -EINVAL;
+	}
+	ret = fgp_arm_hooks();
+	mutex_unlock(&fgp_arm_lock);
+	return ret;
+}
 
 static int __init fgetpriority_init(void)
 {
@@ -380,44 +449,31 @@ static int __init fgetpriority_init(void)
 		return ret;
 	}
 
-	ret = getpriority_hook_init();
-	pr_debug("init: ret: %d\n", ret);
-	if (!ret) {
-		fgp_tag_prime();
-		ret = fgp_zwc_init();
-		if (ret)
-			pr_warn("init: zero-width path guard unavailable: %d\n",
-				ret);
-		ret = 0;
-		goto done;
-	}
-
-	pr_warn("init: raw branch patching fail! falling back to kprobes!\n");
-	ret = getpriority_kp_init();
-	if (!ret) {
-		ret = fgp_zwc_init();
-		if (ret)
-			pr_warn("init: zero-width path guard unavailable: %d\n",
-				ret);
-		ret = 0;
-		goto done;
-	}
-
-	pr_err("init: kp fallback failed! ret: %d\n", ret);
+	if (fgp_abi_init_selftest()) {
+		ret = fgp_arm_hooks();
+		if (ret) {
+			pr_err("init: hook arming failed: %d\n", ret);
 #ifdef MODULE
-	if (raw_hooks_residual()) {
-		pr_err("init: raw hooks still active, keeping module loaded\n");
-		ret = 0;
-		goto done;
-	}
+			if (raw_hooks_residual()) {
+				pr_err("init: raw hooks still active (unarmed, forwarding); keeping module loaded\n");
+				goto keep_loaded;
+			}
 #endif
-	fgp_policy_exit();
-	fgp_conflict_exit();
-	return ret;
+			fgp_policy_exit();
+			fgp_conflict_exit();
+			return ret;
+		}
+	} else {
+		pr_info("init: waiting for userspace ABI layout before arming hooks\n");
+	}
 
-done:;
-	fgp_stat_init();
 #ifdef MODULE
+keep_loaded:;
+	/*
+	 * A new ko may stay unarmed until userspace validates the runtime ABI;
+	 * keep it loaded and pinned like an armed module so userspace can arm
+	 * it later and residual raw hooks can never point at freed code.
+	 */
 	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
 	kobject_del(&THIS_MODULE->mkobj.kobj);
 	/*
@@ -430,12 +486,14 @@ done:;
 	fgp_conflict_hide_self();
 #endif
 	pr_debug("init: ok!\n");
-	return ret;
+	return 0;
 }
 
 static void __exit fgetpriority_exit(void)
 {
 #ifdef MODULE
+	WRITE_ONCE(fgp_hooks_armed, false);
+	smp_mb();
 	fgp_stat_exit();
 	int r = getpriority_hook_exit();
 	if (r)

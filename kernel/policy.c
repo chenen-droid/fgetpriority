@@ -513,6 +513,8 @@ static int fgp_cmd_commit(struct sk_buff *skb, struct genl_info *info)
 
 	if (fgp_genl_version_ok(info))
 		return -EPROTONOSUPPORT;
+	if (!READ_ONCE(fgp_hooks_armed))
+		return -EINVAL;
 
 	mutex_lock(&fgp_policy_lock);
 	if (!fgp_staging_active || fgp_staging_len != fgp_staging_total) {
@@ -603,7 +605,7 @@ static int fgp_cmd_get_state(struct sk_buff *skb, struct genl_info *info)
 	policy = rcu_access_pointer(fgp_active_policy);
 	state.generation = fgp_generation;
 	state.count = policy ? policy->count : 0;
-	state.reserved = fgp_zwc_state();
+	state.reserved = fgp_zwc_state() | fgp_abi_state_flags();
 	state.version_code = FGP_MODULE_VERSION_CODE;
 	state.state_version = FGP_STATE_VERSION;
 	mutex_unlock(&fgp_policy_lock);
@@ -765,6 +767,24 @@ static int fgp_cmd_set_layout(struct sk_buff *skb, struct genl_info *info)
 	return fgp_zwc_set_layout(&layout);
 }
 
+static int fgp_cmd_set_abi(struct sk_buff *skb, struct genl_info *info)
+{
+	const struct nlattr *attr;
+	struct fgp_abi abi;
+	unsigned int len;
+
+	if (fgp_genl_version_ok(info))
+		return -EPROTONOSUPPORT;
+	attr = info->attrs[FGP_ATTR_ABI];
+	if (!attr)
+		return -EINVAL;
+	len = nla_len(attr);
+	if (len != sizeof(abi))
+		return -EINVAL;
+	memcpy(&abi, nla_data(attr), sizeof(abi));
+	return fgp_apply_user_abi(&abi);
+}
+
 static const struct genl_ops fgp_genl_ops[] = {
 	{ .cmd = FGP_CMD_RESET, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_reset },
 	{ .cmd = FGP_CMD_CHUNK, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_chunk },
@@ -772,6 +792,7 @@ static const struct genl_ops fgp_genl_ops[] = {
 	{ .cmd = FGP_CMD_GET_STATE, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_get_state },
 	{ .cmd = FGP_CMD_SET_NAMES, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_names },
 	{ .cmd = FGP_CMD_SET_LAYOUT, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_layout },
+	{ .cmd = FGP_CMD_SET_ABI, .flags = GENL_ADMIN_PERM, .doit = fgp_cmd_set_abi },
 };
 
 static struct genl_family fgp_genl_family = {

@@ -1292,6 +1292,7 @@ fn brief_status_keeps_live_observations_and_last_record_separate() {
                 mode: netlink::ZwcMode::Raw,
                 layout_ready: true,
             },
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         }),
@@ -1973,6 +1974,7 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         }));
@@ -2012,6 +2014,7 @@ mod device {
                 generation: 1,
                 count: 0,
                 zwc: Default::default(),
+                abi: Default::default(),
                 version_code: 0,
                 state_version: 0,
             }
@@ -2024,6 +2027,7 @@ mod device {
                 generation: 1,
                 count: 0,
                 zwc: Default::default(),
+                abi: Default::default(),
                 version_code: 0,
                 state_version: 0,
             }
@@ -2033,6 +2037,7 @@ mod device {
             generation: 2,
             count: 5,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         };
@@ -2046,6 +2051,7 @@ mod device {
                 generation: 3,
                 count: 0,
                 zwc: Default::default(),
+                abi: Default::default(),
                 version_code: 0,
                 state_version: 0,
             }
@@ -2067,6 +2073,7 @@ mod device {
             generation: current.generation + 1,
             count: 3,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         };
@@ -2175,6 +2182,7 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         }));
@@ -2251,6 +2259,7 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         }));
@@ -2323,6 +2332,7 @@ mod device {
             generation: 0,
             count: 0,
             zwc: Default::default(),
+            abi: Default::default(),
             version_code: 0,
             state_version: 0,
         }));

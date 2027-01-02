@@ -444,7 +444,7 @@ static inline bool fgp_zwc_appid_untrusted(int appid)
  */
 static inline int fgp_zwc_caller_appid(void)
 {
-	int uid = (int)current_uid().val;
+	int uid = fgp_task_uid_val(fgp_current());
 	int appid = getpriority_normalize_appid(uid);
 
 	if (appid >= MIN_ISOLATED_PROCESS_UID &&
@@ -984,6 +984,11 @@ FGP_ZWC_KEEP_SYMBOL __nocfi int fgp_hook_link_path_walk(const char *name,
 {
 	int ret;
 
+	if (unlikely(!READ_ONCE(fgp_hooks_armed))) {
+		ret = READ_ONCE(fgp_zwc_link_path_walk_fn)(name, nd);
+		asm volatile("" : "+r"(ret));
+		return ret;
+	}
 	if (unlikely(fgp_zwc_should_block(name, nd))) {
 		asm volatile("" ::: "memory");
 		return -ENOENT;
@@ -1006,6 +1011,8 @@ static int fgp_zwc_kp_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	void *nd = (void *)regs->regs[1];
 
 	(void)p;
+	if (!READ_ONCE(fgp_hooks_armed))
+		return 0;
 	if (fgp_zwc_should_block(name, nd)) {
 		regs->pc = (unsigned long)fgp_zwc_kp_stub;
 #ifdef PSR_BTYPE_MASK

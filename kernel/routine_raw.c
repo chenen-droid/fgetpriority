@@ -43,10 +43,16 @@ extern void free_uid(struct user_struct *);
 KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 {
 	unsigned int original = (unsigned int)__kuid_val(uid);
-	unsigned int replacement = fgp_getpriority_replacement((int)original);
-	unsigned int query = fgp_select_u32(replacement, original, replacement);
-	struct user_struct *ret = gphook_find_user(KUIDT_INIT(query));
+	unsigned int replacement = 0;
+	unsigned int query = original;
+	struct user_struct *ret;
 	struct user_struct *drop;
+
+	if (READ_ONCE(fgp_hooks_armed)) {
+		replacement = fgp_getpriority_replacement((int)original);
+		query = fgp_select_u32(replacement, original, replacement);
+	}
+	ret = gphook_find_user(KUIDT_INIT(query));
 
 	asm volatile("" : "+r"(ret));
 	drop = (struct user_struct *)fgp_select_ulong((unsigned long)ret, 0ul,
@@ -65,12 +71,22 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
  */
 KEEP_SYMBOL_NO_TAIL int gphook_commit_creds(struct cred *new)
 {
-	unsigned int before = (unsigned int)__kuid_val(current_fsuid());
-	unsigned int after = new ? (unsigned int)__kuid_val(new->fsuid) : before;
-	int ret = gphook_commit_creds(new);
+	bool armed = READ_ONCE(fgp_hooks_armed);
+	unsigned int before = 0;
+	unsigned int after = 0;
+	int ret;
+
+	if (armed) {
+		const struct cred *cur = fgp_task_cred(fgp_current());
+
+		if (cur)
+			before = fgp_cred_fsuid_val(cur);
+		after = new ? fgp_cred_fsuid_val(new) : before;
+	}
+	ret = gphook_commit_creds(new);
 
 	asm volatile("" : "+r"(ret));
-	if (!ret)
+	if (armed && !ret)
 		fgp_tag_after_commit(before, after);
 	return ret;
 }

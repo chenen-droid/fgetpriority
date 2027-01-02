@@ -171,7 +171,7 @@ static int fgp_stat_getattr(FGP_GETATTR_PARAMS)
 		return fgp_stat_fallback_getattr(FGP_GETATTR_ARGS);
 	}
 	ret = target->orig_getattr(FGP_GETATTR_ARGS);
-	if (!ret)
+	if (!ret && READ_ONCE(fgp_hooks_armed))
 		fgp_stat_adjust(target, stat);
 	return ret;
 }

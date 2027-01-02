@@ -59,6 +59,8 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	kuid_t *p_uid = (kuid_t *)&PT_REGS_PARM1(regs);
 
+	if (!READ_ONCE(fgp_hooks_armed))
+		return 0;
 	if (!kp_syscall_caller((unsigned long)PT_REGS_RET(regs)))
 		return 0;
 
