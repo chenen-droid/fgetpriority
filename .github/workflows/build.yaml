@@ -151,6 +151,13 @@ jobs:
             if ! printf '%s\n' "$notes" | grep -qiE 'aarch64 feature:.*bti'; then
               echo "fgetpriority.ko is missing the BTI ELF property; notes:" >&2
               printf '%s\n' "$notes" >&2
+              clang --version 2>&1 | head -n 1 >&2 || true
+              for obj in fgetpriority.o main.o fgetpriority.mod.o; do
+                if [ -f "$obj" ]; then
+                  echo "--- $obj property:" >&2
+                  llvm-readelf -n "$obj" 2>&1 | grep -i feature >&2 || true
+                fi
+              done
               exit 1
             fi
 
