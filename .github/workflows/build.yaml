@@ -178,7 +178,15 @@ jobs:
                 gsub(/[<>:]/, "", name)
                 if (getline <= 0) next
                 raw[name] = $0
-                first[name] = tolower($2)
+                if (length($2) == 8 && $2 ~ /^[0-9a-fA-F]+$/)
+                  w = tolower($2)
+                else if (length($2) == 2 && length($3) == 2 &&
+                         length($4) == 2 && length($5) == 2 &&
+                         $2 ~ /^[0-9a-fA-F]+$/ && $5 ~ /^[0-9a-fA-F]+$/)
+                  w = tolower($5 $4 $3 $2)
+                else
+                  w = ""
+                first[name] = w
                 next
               }
               END {
