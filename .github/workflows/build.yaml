@@ -172,12 +172,13 @@ jobs:
             else
               objdump=objdump
             fi
-            "$objdump" -d --no-show-raw-insn fgetpriority.ko | awk -v syms="fgp_tosya_module_notify fgp_cmd_reset fgp_cmd_chunk fgp_cmd_commit fgp_cmd_get_state fgp_cmd_set_names fgp_cmd_set_layout fgp_cmd_set_abi kp_find_user_pre fgp_zwc_kp_pre_handler gphook_find_user gphook_commit_creds fgp_hook_link_path_walk $cb fgp_stat_getattr" '
+            "$objdump" -d fgetpriority.ko | awk -v syms="fgp_tosya_module_notify fgp_cmd_reset fgp_cmd_chunk fgp_cmd_commit fgp_cmd_get_state fgp_cmd_set_names fgp_cmd_set_layout fgp_cmd_set_abi kp_find_user_pre fgp_zwc_kp_pre_handler gphook_find_user gphook_commit_creds fgp_hook_link_path_walk $cb fgp_stat_getattr" '
               /^[0-9a-fA-F]+ </ {
                 name = $2
                 gsub(/[<>:]/, "", name)
                 if (getline <= 0) next
-                exact[name] = $2
+                raw[name] = $0
+                first[name] = tolower($2)
                 next
               }
               END {
@@ -187,15 +188,19 @@ jobs:
                   w = want[i]
                   found = 0
                   good = 0
-                  for (name in exact) {
+                  for (name in first) {
                     if (name == w || index(name, w ".") == 1 || index(name, w "$") == 1) {
                       found = 1
-                      if (exact[name] == "bti") good = 1
+                      # call-compatible BTI landing pads: bti c / bti jc /
+                      # paciasp / pacibsp (all accept BTYPE=call, which is
+                      # what blr and br x16 use for these callbacks).
+                      if (first[name] ~ /^(d503245f|d50324df|d503233f|d503237f)$/)
+                        good = 1
                     }
                   }
                   if (!good) {
                     if (found)
-                      printf("BTI assertion failed: %s entry is not bti\n", w) > "/dev/stderr"
+                      printf("BTI assertion failed: %s entry lacks landing pad: %s\n", w, raw[w]) > "/dev/stderr"
                     else
                       printf("BTI assertion failed: symbol %s not found\n", w) > "/dev/stderr"
                     fail = 1
