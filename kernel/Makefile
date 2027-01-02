@@ -59,4 +59,7 @@ CFLAGS_REMOVE_main.o += -fsanitize=shadow-call-stack
 # Emit BTI landing pads (and PAC-ret) so kernel callbacks into this module
 # (notifier, genl doit, kprobe, kallsyms walk, inode getattr, raw hooks)
 # never hit a Branch Target Exception on kernels with ARM64_BTI_KERNEL.
-CFLAGS_main.o += $(call cc-option, -mbranch-protection=standard)
+# ccflags-y (not just CFLAGS_main.o) is required: the generated
+# fgetpriority.mod.o is linked into the final ko and its GNU property note
+# otherwise clears the BTI feature bit when the linker intersects them.
+ccflags-y += $(call cc-option, -mbranch-protection=standard)

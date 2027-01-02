@@ -149,7 +149,8 @@ jobs:
               notes=$(readelf -n fgetpriority.ko)
             fi
             if ! printf '%s\n' "$notes" | grep -qiE 'aarch64 feature:.*bti'; then
-              echo "fgetpriority.ko is missing the BTI ELF property" >&2
+              echo "fgetpriority.ko is missing the BTI ELF property; notes:" >&2
+              printf '%s\n' "$notes" >&2
               exit 1
             fi
 
