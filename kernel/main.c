@@ -332,6 +332,31 @@ static size_t get_ksym_size(uintptr_t symbol_addr)
 	return symbolsize;
 }
 
+/*
+ * The module hides itself from the module list during init, so kallsyms can
+ * no longer resolve or size module-local symbols when hooks are armed later
+ * from FGP_CMD_SET_ABI.  Use direct symbol addresses and cache their sizes
+ * while the module is still visible (or so early that the resolver works).
+ */
+struct fgp_self_sym {
+	uintptr_t addr;
+	size_t size;
+};
+
+#define FGP_SELF_SYM_COUNT 2u
+static struct fgp_self_sym fgp_self_syms[FGP_SELF_SYM_COUNT];
+
+static size_t fgp_self_sym_size(uintptr_t addr)
+{
+	unsigned int i;
+
+	for (i = 0; i < FGP_SELF_SYM_COUNT; i++) {
+		if (fgp_self_syms[i].addr == addr && fgp_self_syms[i].size)
+			return fgp_self_syms[i].size;
+	}
+	return get_ksym_size(addr);
+}
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) // probe_kernel_read
 __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 {
@@ -360,6 +385,22 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "routine_kp.c"
 #include "zwc.c"
 #include "stat_guard.c"
+
+/* Cache module-local symbol addresses/sizes while kallsyms can still see us. */
+static void fgp_cache_self_syms(void)
+{
+	uintptr_t addrs[FGP_SELF_SYM_COUNT];
+	unsigned int i;
+
+	addrs[0] = (uintptr_t)&gphook_find_user;
+	addrs[1] = (uintptr_t)&gphook_commit_creds;
+	for (i = 0; i < FGP_SELF_SYM_COUNT; i++) {
+		if (!fgp_self_syms[i].addr) {
+			fgp_self_syms[i].addr = addrs[i];
+			fgp_self_syms[i].size = get_ksym_size(addrs[i]);
+		}
+	}
+}
 
 /*
  * Arm every hook after the runtime task layout/current ABI has been
@@ -448,6 +489,8 @@ static int __init fgetpriority_init(void)
 		fgp_conflict_exit();
 		return ret;
 	}
+
+	fgp_cache_self_syms();
 
 	if (fgp_abi_init_selftest()) {
 		ret = fgp_arm_hooks();

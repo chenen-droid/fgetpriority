@@ -95,7 +95,7 @@ KEEP_SYMBOL_NO_TAIL int gphook_commit_creds(struct cred *new)
 #undef KEEP_SYMBOL_NO_TAIL
 
 #ifdef CONFIG_MODULES
-#define kernel_function_lookup(name) kallsyms_lookup_name(#name)
+#define kernel_function_lookup(name) ((uintptr_t)&(name))
 #else
 #define kernel_function_lookup(name) ({ 						\
 	pr_debug("kernel_function_lookup: %s addr: 0x%lx\n", #name, (uintptr_t)&name);	\
@@ -734,7 +734,7 @@ static int raw_patch_self_call(uintptr_t hook_fn, uintptr_t real_fn)
 
 	if (!hook_fn || !real_fn)
 		return -ENOENT;
-	hook_sz = get_ksym_size(hook_fn);
+	hook_sz = fgp_self_sym_size(hook_fn);
 	if (!hook_sz)
 		return -ENOENT;
 	ret = arm64_b_or_bl_patch(hook_fn, hook_sz, hook_fn, real_fn);
@@ -879,7 +879,7 @@ static int getpriority_find_user_hook_init(uintptr_t symbol_addr,
 	gp_free_stub_p = kernel_function_lookup(gp_free_uid);
 	if (!gp_free_stub_p)
 		return -ENOENT;
-	ret = arm64_b_or_bl_patch(hook_p, get_ksym_size(hook_p),
+	ret = arm64_b_or_bl_patch(hook_p, fgp_self_sym_size(hook_p),
 				  gp_free_stub_p, aux_addr);
 	pr_debug("patch_hook: gp_free_uid ret: %d\n", ret);
 	if (ret)
