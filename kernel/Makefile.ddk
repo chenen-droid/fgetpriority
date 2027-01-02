@@ -9,7 +9,12 @@ MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 $(info -- KDIR: $(KDIR))
 $(info -- MDIR: $(MDIR))
 
+# KBUILD_CFLAGS_MODULE reaches both the unity object and kbuild's generated
+# fgetpriority.mod.o (linked separately by scripts/Makefile.modfinal, which
+# does not read this module Makefile). Without it the final ko's intersected
+# GNU property note loses the BTI bit.
 modules:
-	make -C $(KDIR) M=$(MDIR) modules
+	make -C $(KDIR) M=$(MDIR) \
+		KBUILD_CFLAGS_MODULE="-DMODULE -mbranch-protection=pac-ret+bti" modules
 clean:
 	make -C $(KDIR) M=$(MDIR) clean

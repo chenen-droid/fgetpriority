@@ -59,10 +59,8 @@ CFLAGS_REMOVE_main.o += -fsanitize=shadow-call-stack
 # Emit BTI landing pads (and PAC-ret) so kernel callbacks into this module
 # (notifier, genl doit, kprobe, kallsyms walk, inode getattr, raw hooks)
 # never hit a Branch Target Exception on kernels with ARM64_BTI_KERNEL.
-# Keep BTI enabled for every object linked into fgetpriority.ko, including
-# kbuild's generated fgetpriority.mod.o: the linker intersects GNU property
-# notes, so a PAC-only mod.o clears the BTI feature bit in the final ko.
+# Makefile.ddk passes the same flag via KBUILD_CFLAGS_MODULE so kbuild's
+# separately linked fgetpriority.mod.o keeps the BTI GNU property bit too.
 FGP_BRANCH_PROTECTION := -mbranch-protection=pac-ret+bti
 ccflags-y += $(FGP_BRANCH_PROTECTION)
 CFLAGS_main.o += $(FGP_BRANCH_PROTECTION)
-CFLAGS_fgetpriority.mod.o += $(FGP_BRANCH_PROTECTION)
