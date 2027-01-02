@@ -69,7 +69,7 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 	return 0;
 }
 
-static __init int getpriority_kp_init(void)
+static int getpriority_kp_init(void)
 {
 	kp_find_user = init_kprobe("find_user", (kprobe_pre_handler_t)kp_find_user_pre);
 	if (!kp_find_user)

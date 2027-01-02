@@ -922,7 +922,7 @@ static int getpriority_find_user_hook_init(uintptr_t symbol_addr,
 	return 0;
 }
 
-static __init int getpriority_hook_init(void)
+static int getpriority_hook_init(void)
 {
 	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
 	uintptr_t hook_p;
